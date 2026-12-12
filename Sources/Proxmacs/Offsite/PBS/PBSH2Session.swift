@@ -26,6 +26,10 @@ final class PBSH2Session: @unchecked Sendable {
     /// adds the change in initial window size to that stream's target window in an Int32, and traps on overflow.
     static let streamWindowSize = 32 * 1024 * 1024
 
+    /// Our inbound window for the whole connection, also as PBS uses. HTTP/2 starts it at 64 KiB, which would cap
+    /// downloads at 64 KiB per round trip whatever the stream windows; swift-nio-http2 widens it once data arrives.
+    static let connectionWindowSize = 32 * 1024 * 1024
+
     private let channel: Channel
     private let multiplexer: NIOHTTP2Handler.StreamMultiplexer
 
@@ -182,6 +186,7 @@ private final class PBSUpgrader: NIOHTTPClientProtocolUpgrader, @unchecked Senda
         // The failure handler only understands HTTP/1 parts; drop it before HTTP/2 frames flow.
         return context.pipeline.removeHandler(name: UpgradeFailureHandler.name).flatMapThrowing {
             var connection = NIOHTTP2Handler.ConnectionConfiguration()
+            connection.targetWindowSize = PBSH2Session.connectionWindowSize
             connection.initialSettings = [
                 HTTP2Setting(parameter: .maxConcurrentStreams, value: 100),
                 HTTP2Setting(parameter: .initialWindowSize, value: PBSH2Session.streamWindowSize),
