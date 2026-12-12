@@ -21,6 +21,11 @@ final class PBSH2Session: @unchecked Sendable {
     static let backupProtocol = "proxmox-backup-protocol-v1"
     static let readerProtocol = "proxmox-backup-reader-protocol-v1"
 
+    /// Our inbound window per stream, as PBS uses for its own. Not the (1 << 31) - 2 that proxmox-backup-client
+    /// asks for: when PBS acknowledges our SETTINGS after a stream has opened (a busy server), swift-nio-http2
+    /// adds the change in initial window size to that stream's target window in an Int32, and traps on overflow.
+    static let streamWindowSize = 32 * 1024 * 1024
+
     private let channel: Channel
     private let multiplexer: NIOHTTP2Handler.StreamMultiplexer
 
@@ -179,11 +184,11 @@ private final class PBSUpgrader: NIOHTTPClientProtocolUpgrader, @unchecked Senda
             var connection = NIOHTTP2Handler.ConnectionConfiguration()
             connection.initialSettings = [
                 HTTP2Setting(parameter: .maxConcurrentStreams, value: 100),
-                HTTP2Setting(parameter: .initialWindowSize, value: (1 << 31) - 2),
+                HTTP2Setting(parameter: .initialWindowSize, value: PBSH2Session.streamWindowSize),
                 HTTP2Setting(parameter: .maxFrameSize, value: 4 * 1024 * 1024),
             ]
             var stream = NIOHTTP2Handler.StreamConfiguration()
-            stream.targetWindowSize = 32 * 1024 * 1024
+            stream.targetWindowSize = PBSH2Session.streamWindowSize
             // PBS never opens streams towards the client.
             promise.succeed(try channel.pipeline.syncOperations.configureHTTP2Pipeline(
                 mode: .client, connectionConfiguration: connection, streamConfiguration: stream
