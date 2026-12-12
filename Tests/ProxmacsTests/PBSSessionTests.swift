@@ -4,6 +4,7 @@ import NIOHTTP1
 import NIOHTTP2
 import NIOPosix
 import NIOSSL
+import Synchronization
 import XCTest
 @testable import Proxmacs
 
@@ -45,6 +46,31 @@ final class PBSSessionTests: XCTestCase {
         await session.close()
     }
 
+    /// A busy PBS (two backups at once) can acknowledge the client's SETTINGS only after the client has opened
+    /// its first stream. 0.7.0 crashed there: swift-nio-http2 adds the change in the initial window size to the
+    /// target window of each open stream, in an Int32, and a window near 2^31 overflowed it.
+    func testSettingsAcknowledgedWhileRequestsAreOpen() async throws {
+        try await server.stop()
+        server = try await MockPBS.start(holdUntilFirstRequest: true)
+        let session = try await open()
+        let previous = try await session.json(.GET, "/previous", query: [("archive-name", "disk.img.fidx")]) as? [String: Any]
+        XCTAssertEqual(previous?["uri"] as? String, "/previous?archive-name=disk.img.fidx")
+
+        let large = try await session.download("/large", query: [])
+        XCTAssertEqual(large.count, MockPBS.largeSize)
+        await session.close()
+    }
+
+    /// HTTP/2 starts the connection window at 64 KiB. Left there, it caps downloads (restore, verify) at 64 KiB
+    /// per round trip, however wide the stream windows are.
+    func testDownloadWidensConnectionWindow() async throws {
+        let session = try await open()
+        let large = try await session.download("/large", query: [])
+        XCTAssertEqual(large.count, MockPBS.largeSize)
+        await session.close()
+        XCTAssertGreaterThan(server.connectionWindow.largestIncrement, 65_535)
+    }
+
     func testRejectedUpgradeReportsServerMessage() async throws {
         do {
             _ = try await open(secret: "wrong")
@@ -79,8 +105,9 @@ private struct MockPBS {
     let channel: Channel
     let settings: PBSSettings
     let directory: URL
+    let connectionWindow: ConnectionWindowLog
 
-    static func start() async throws -> MockPBS {
+    static func start(holdUntilFirstRequest: Bool = false) async throws -> MockPBS {
         let directory = FileManager.default.temporaryDirectory.appending(path: "proxmacs-pbs-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let cert = directory.appending(path: "cert.pem"), key = directory.appending(path: "key.pem")
@@ -94,20 +121,22 @@ private struct MockPBS {
             privateKey: .privateKey(try NIOSSLPrivateKey(file: key.path, format: .pem))
         ))
         let fingerprint = SHA256.hash(data: try certificates[0].toDERBytes()).map { String(format: "%02X", $0) }.joined(separator: ":")
+        let connectionWindow = ConnectionWindowLog()
 
         let channel = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .childChannelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
                     let pipeline = channel.pipeline.syncOperations
                     try pipeline.addHandler(NIOSSLServerHandler(context: tls))
-                    try pipeline.configureHTTPServerPipeline(withServerUpgrade: (upgraders: [Upgrader()], completionHandler: { _ in }))
+                    let upgrader = Upgrader(holdUntilFirstRequest: holdUntilFirstRequest, connectionWindow: connectionWindow)
+                    try pipeline.configureHTTPServerPipeline(withServerUpgrade: (upgraders: [upgrader], completionHandler: { _ in }))
                     try pipeline.addHandler(Unauthorized(), name: Unauthorized.name)
                 }
             }
             .bind(host: "127.0.0.1", port: 0).get()
         let settings = PBSSettings(host: "127.0.0.1", port: channel.localAddress?.port ?? 0, datastore: "store",
                                    authId: authId, fingerprint: fingerprint)
-        return MockPBS(channel: channel, settings: settings, directory: directory)
+        return MockPBS(channel: channel, settings: settings, directory: directory, connectionWindow: connectionWindow)
     }
 
     func stop() async throws {
@@ -119,6 +148,8 @@ private struct MockPBS {
     struct Upgrader: HTTPServerProtocolUpgrader, Sendable {
         let supportedProtocol = PBSH2Session.backupProtocol
         let requiredUpgradeHeaders: [String] = []
+        let holdUntilFirstRequest: Bool
+        let connectionWindow: ConnectionWindowLog
 
         func buildUpgradeResponse(channel: Channel, upgradeRequest: HTTPRequestHead,
                                   initialResponseHeaders: HTTPHeaders) -> EventLoopFuture<HTTPHeaders> {
@@ -132,12 +163,70 @@ private struct MockPBS {
             context.eventLoop.makeCompletedFuture {
                 let pipeline = context.pipeline.syncOperations
                 pipeline.removeHandler(name: Unauthorized.name, promise: nil)
+                if holdUntilFirstRequest { try pipeline.addHandler(HoldUntilFirstRequest()) }
                 _ = try pipeline.configureHTTP2Pipeline(mode: .server, connectionConfiguration: .init(), streamConfiguration: .init()) { stream in
                     stream.eventLoop.makeCompletedFuture {
                         try stream.pipeline.syncOperations.addHandlers([HTTP2FramePayloadToHTTP1ServerCodec(), Echo()])
                     }
                 }
+                try pipeline.addHandler(ConnectionWindowWatcher(log: connectionWindow))
             }
+        }
+    }
+
+    /// The largest WINDOW_UPDATE increment the client has sent for the whole connection.
+    final class ConnectionWindowLog: Sendable {
+        private let largest = Mutex(0)
+        var largestIncrement: Int { largest.withLock { $0 } }
+        func record(_ increment: Int) { largest.withLock { $0 = max($0, increment) } }
+    }
+
+    /// Sees the connection's own frames (stream 0), which the HTTP/2 handler passes on, and logs WINDOW_UPDATEs.
+    final class ConnectionWindowWatcher: ChannelInboundHandler {
+        typealias InboundIn = HTTP2Frame
+
+        private let log: ConnectionWindowLog
+        init(log: ConnectionWindowLog) { self.log = log }
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            if case .windowUpdate(let increment) = unwrapInboundIn(data).payload { log.record(increment) }
+            context.fireChannelRead(data)
+        }
+    }
+
+    /// Holds the client's HTTP/2 bytes back until they include its first request (a HEADERS frame), so the
+    /// server's SETTINGS ACK reaches the client only once that request's stream is open.
+    final class HoldUntilFirstRequest: ChannelInboundHandler {
+        typealias InboundIn = ByteBuffer
+
+        private var held: [NIOAny] = []
+        private var bytes = ByteBuffer()
+        private var released = false
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            guard !released else { return context.fireChannelRead(data) }
+            var buffer = unwrapInboundIn(data)
+            bytes.writeBuffer(&buffer)
+            held.append(data)
+            guard Self.containsHeaders(bytes) else { return }
+            released = true
+            held.forEach(context.fireChannelRead)
+            held = []
+            context.fireChannelReadComplete()
+        }
+
+        func channelReadComplete(context: ChannelHandlerContext) {
+            if released { context.fireChannelReadComplete() }
+        }
+
+        /// Walks the frames after the 24-byte connection preface for one of type HEADERS (1).
+        private static func containsHeaders(_ buffer: ByteBuffer) -> Bool {
+            var offset = buffer.readerIndex + 24
+            while let header = buffer.getBytes(at: offset, length: 9) {
+                if header[3] == 1 { return true }
+                offset += 9 + (Int(header[0]) << 16 | Int(header[1]) << 8 | Int(header[2]))
+            }
+            return false
         }
     }
 
