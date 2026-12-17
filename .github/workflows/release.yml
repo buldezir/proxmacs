@@ -176,11 +176,16 @@ jobs:
           # In the swift:6.2-rhel-ubi9 image: its glibc 2.34 and unversioned
           # libcurl make a binary for RHEL 9, Debian 12, Ubuntu 22.04 and
           # newer.
+          # The checkout is the runner's, and the container's root builds it.
           docker run --rm -v "$PWD:/src" -w /src -e VERSION="${v:-0.1}" swift:6.2-rhel-ubi9 \
-            bash -c 'dnf install -y -q zlib-devel && SKIP_WEB=1 ./scripts/build-linux.sh'
+            bash -c 'git config --global --add safe.directory /src && dnf install -y -q zlib-devel && SKIP_WEB=1 ./scripts/build-linux.sh'
           mkdir dist
           cp build/proxmacs-*-linux-arm64.tar.gz dist/
-          tar -tzf dist/proxmacs-*-linux-arm64.tar.gz | head -20
+          ls -l dist
+          # The binary starts on a system that isn't the one it was built on.
+          tar -xzf dist/proxmacs-*-linux-arm64.tar.gz -C "$RUNNER_TEMP"
+          cat "$RUNNER_TEMP"/proxmacs-*/share/proxmacs/VERSION
+          PROXMACS_SUPPORT_DIR="$RUNNER_TEMP/data" "$RUNNER_TEMP"/proxmacs-*/bin/proxmacs storage
         env:
           INPUT_VERSION: ${{ inputs.version }}
       - uses: actions/upload-artifact@v7
