@@ -41,7 +41,8 @@ struct QEMU: Sendable {
 
     /// One of a running VM's sockets (`qmp`, `qga`, `vnc`), its pid file (`pid`), or a share's socket (`fs0.sock`).
     static func socket(_ vm: String, _ kind: String) -> URL {
-        (Paths.runtimeDirectory() ?? FileManager.default.temporaryDirectory).appending(path: "\(vm).\(kind)")
+        // Never the temporary directory, which every user shares on Linux.
+        (Paths.runtimeDirectory() ?? Paths.support.appending(path: "run", directoryHint: .isDirectory)).appending(path: "\(vm).\(kind)")
     }
 
     /// The VM's QEMU process, while it runs.
@@ -264,13 +265,33 @@ struct QEMU: Sendable {
     // MARK: - Pausing
 
     /// Names the process that paused the VM, so that a pause which outlived it (Proxmacs killed during a backup)
-    /// can be told from one in progress.
+    /// can be told from one in progress: its pid and when it started, since a later process can get the same pid.
     static func pauseMarker(_ vm: String) -> URL { socket(vm, "paused") }
+
+    /// When a process started, in clock ticks since boot: the 22nd field of /proc/<pid>/stat.
+    static func startTime(of process: pid_t) -> UInt64? {
+        guard let stat = try? String(contentsOfFile: "/proc/\(process)/stat", encoding: .utf8) else { return nil }
+        return startTime(stat: stat)
+    }
+
+    static func startTime(stat: String) -> UInt64? {
+        // The command name, in parentheses, may contain spaces: the fields start after its closing one.
+        guard let close = stat.lastIndex(of: ")") else { return nil }
+        let fields = stat[stat.index(after: close)...].split(separator: " ")
+        return fields.count > 19 ? UInt64(fields[19]) : nil
+    }
+
+    /// Whether the process that wrote a pause marker (`<pid> <start time>`) still runs.
+    static func pauseOwnerRuns(_ marker: String) -> Bool {
+        let fields = marker.split(whereSeparator: \.isWhitespace)
+        guard fields.count == 2, let owner = pid_t(fields[0]), let started = UInt64(fields[1]) else { return false }
+        return startTime(of: owner) == started
+    }
 
     /// Stops the guest's CPUs, after QEMU has written what the guest sent to its disks: their image files then hold
     /// a point in time and don't change until `resume`.
     func pause(_ name: String) async throws {
-        try? Data(String(getpid()).utf8).write(to: Self.pauseMarker(name))
+        try? Data("\(getpid()) \(Self.startTime(of: getpid()) ?? 0)".utf8).write(to: Self.pauseMarker(name))
         do {
             try await QMP.execute(name, "stop", timeout: 60)
         } catch {
@@ -309,7 +330,7 @@ struct QEMU: Sendable {
             let marker = pauseMarker(name)
             guard let text = try? String(contentsOf: marker, encoding: .utf8) else { continue }
             // Still at it, in this process or another.
-            if let owner = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), owner == getpid() || kill(owner, 0) == 0 { continue }
+            if pauseOwnerRuns(text) { continue }
             guard pid(name) != nil else {
                 try? FileManager.default.removeItem(at: marker)
                 continue

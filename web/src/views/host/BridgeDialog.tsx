@@ -35,8 +35,9 @@ export function BridgeHint() {
 }
 
 /**
- * Moves a wired port onto a new bridge (`bridge-add` on the server, as root). The change is kept only once this page
- * reaches Proxmacs again over the bridge; otherwise NetworkManager puts the old settings back after a minute.
+ * Moves a wired port onto a new bridge (`bridge-add` on the server, as root). The change is kept once this page
+ * reaches Proxmacs again over the bridge; otherwise NetworkManager puts the old settings back after a minute. A page
+ * that reaches Proxmacs another way (on the host itself, over Wi-Fi) can't tell whether the bridge works, and asks.
  */
 export function BridgeDialog({ onClose }: { onClose: () => void }) {
   const { reloadInterfaces } = useApp();
@@ -73,7 +74,7 @@ export function BridgeDialog({ onClose }: { onClose: () => void }) {
         let current = (await within(api<BridgeSetup>('GET', '/api/host/bridge'), 4000)).job;
         setLost(false);
         // This page reached Proxmacs over the new bridge, which is what keeps it.
-        if (current?.phase === 'confirm') current = await within(api<BridgeJob>('POST', '/api/host/bridge/confirm'), 30000);
+        if (current?.phase === 'confirm' && current.overBridge) current = await within(api<BridgeJob>('POST', '/api/host/bridge/confirm'), 30000);
         setJob(current);
         if (!active(current)) {
           stopped = true;
@@ -96,6 +97,14 @@ export function BridgeDialog({ onClose }: { onClose: () => void }) {
     try {
       setJob(await api<BridgeJob>('POST', '/api/host/bridge', { device, name: name.trim() }));
       setWatching(true);
+    } catch (err) {
+      report(err);
+    }
+  };
+
+  const keep = async () => {
+    try {
+      setJob(await api<BridgeJob>('POST', '/api/host/bridge/confirm'));
     } catch (err) {
       report(err);
     }
@@ -155,6 +164,9 @@ export function BridgeDialog({ onClose }: { onClose: () => void }) {
         </div>
         <div className="modal-footer">
           {!active(job) && <button type="button" className="btn" onClick={onClose}>{job ? 'Close' : 'Cancel'}</button>}
+          {job?.phase === 'confirm' && job.overBridge === false && (
+            <button type="button" className="btn primary" onClick={keep}>Keep {job.bridge}</button>
+          )}
           {!job && ready && (
             <button type="submit" className="btn primary" disabled={!setup.privileged}>Set up {name.trim() || 'bridge'}</button>
           )}
@@ -167,6 +179,20 @@ export function BridgeDialog({ onClose }: { onClose: () => void }) {
 function Progress({ job, lost }: { job: BridgeJob; lost: boolean }) {
   if (job.phase === 'done') return <p><Badge kind="ok">done</Badge> {job.message}</p>;
   if (job.phase === 'failed' || job.phase === 'undone') return <p><Badge kind="err">{job.phase}</Badge> {job.message}</p>;
+  if (job.phase === 'confirm' && job.overBridge === false) {
+    return (
+      <>
+        <p>
+          <Badge kind="warn">check</Badge> {job.bridge} is up{job.addresses.length ? <> with <span className="mono">{job.addresses.join(', ')}</span></> : null},
+          but this page doesn't reach Proxmacs over it, so it can't tell whether the network still works there.
+        </p>
+        <p className="hint">
+          Check that the host answers on its LAN address, then keep the bridge.
+          {job.secondsLeft != null && ` Otherwise the old settings come back in ${job.secondsLeft} s.`}
+        </p>
+      </>
+    );
+  }
   return (
     <>
       <p><Spinner /> {job.phase === 'confirm' ? `Keeping ${job.bridge}…` : `Moving ${job.device} onto ${job.bridge}…`}</p>

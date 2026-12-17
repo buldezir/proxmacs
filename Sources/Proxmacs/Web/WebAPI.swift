@@ -208,10 +208,12 @@ struct WebAPI: Sendable {
     // MARK: Bridge setup
 
     #if os(Linux)
-    /// Puts a wired port on a new bridge (BridgeSetup), kept once the browser reaches Proxmacs over it.
+    /// Puts a wired port on a new bridge (BridgeSetup), kept once the browser reaches Proxmacs over it. A job says
+    /// whether the request asking about it came in over the bridge (`overBridge`); the web UI confirms by itself
+    /// only then, and otherwise asks.
     private func registerBridge(_ router: Router<WebContext>) {
         let state = state
-        router.get("/api/host/bridge") { _, _ in
+        router.get("/api/host/bridge") { _, context in
             let reason = await BridgeSetup.unsupportedReason()
             let candidates = reason == nil ? await BridgeSetup.candidates() : []
             let preferred = await NetworkInterfaces.defaultRoute()
@@ -227,10 +229,10 @@ struct WebAPI: Sendable {
                 "name": name,
                 "privileged": privileged,
                 "command": "sudo \(CLI.command) bridge-add \(device ?? "<port>")\(name == "br0" ? "" : " --name \(name)")",
-                "job": await BridgeJob.shared.status()?.json as Any? ?? NSNull(),
+                "job": await BridgeJob.shared.status()?.json(arrivedAt: context.localAddress) as Any? ?? NSNull(),
             ])
         }
-        router.post("/api/host/bridge") { request, _ in
+        router.post("/api/host/bridge") { request, context in
             await API.guarded {
                 let body = try await API.body(request)
                 guard let device = body["device"] as? String else { throw APIError(message: "device is required") }
@@ -239,13 +241,13 @@ struct WebAPI: Sendable {
                 Task { @MainActor in
                     await state.perform(nil, "Bridge \(device) as \(bridge)") { _ in try await BridgeJob.shared.outcome() }
                 }
-                return API.json(await BridgeJob.shared.status()?.json ?? [:], status: .accepted)
+                return API.json(await BridgeJob.shared.status()?.json(arrivedAt: context.localAddress) ?? [:], status: .accepted)
             }
         }
-        router.post("/api/host/bridge/confirm") { _, _ in
+        router.post("/api/host/bridge/confirm") { _, context in
             await API.guarded {
                 try await BridgeJob.shared.confirm()
-                return API.json(await BridgeJob.shared.status()?.json ?? [:])
+                return API.json(await BridgeJob.shared.status()?.json(arrivedAt: context.localAddress) ?? [:])
             }
         }
     }

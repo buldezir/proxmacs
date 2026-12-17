@@ -73,6 +73,10 @@ enum Paths {
         candidates.append(URL(fileURLWithPath: "/run/user/\(getuid())/proxmacs", isDirectory: true))
         #endif
         candidates.append(URL(fileURLWithPath: "/tmp/proxmacs-\(getuid())", isDirectory: true))
+        #if os(Linux)
+        // Should someone else have taken that name in /tmp, which everyone shares there.
+        candidates.append(support.appending(path: "run", directoryHint: .isDirectory))
+        #endif
         for dir in candidates {
             // The parent of /run/user/<uid>/proxmacs must exist already: it is the user's, made by systemd-logind.
             guard dir.path.hasPrefix("/tmp/") || FileManager.default.fileExists(atPath: dir.deletingLastPathComponent().path) else { continue }
@@ -81,8 +85,10 @@ enum Paths {
                 guard mkdir(dir.path, 0o700) == 0 || errno == EEXIST else { continue }
                 guard lstat(dir.path, &st) == 0 else { continue }
             }
-            // Someone else's: not safe to put sockets in.
-            if st.st_uid == getuid(), (st.st_mode & S_IFMT) == S_IFDIR { return dir }
+            // Someone else's: not safe to put sockets in. Nor is one that others can enter: QEMU's sockets control
+            // the VM, and its guest agent's runs commands in the guest.
+            guard st.st_uid == getuid(), (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+            if st.st_mode & 0o077 == 0 || chmod(dir.path, 0o700) == 0 { return dir }
         }
         return nil
     }

@@ -284,6 +284,8 @@ export interface BridgeJob {
   addresses: string[];
   /** While `confirm`: seconds until NetworkManager puts the old settings back. */
   secondsLeft: number | null;
+  /** While `confirm`: whether this request reached Proxmacs at one of the bridge's addresses. */
+  overBridge: boolean | null;
 }
 
 export interface Image {

@@ -485,6 +485,16 @@ final class GuestAgentTests: XCTestCase {
         _ = try await GuestAgent.execute(vm, "guest-ping")   // it answered: polls ask again
     }
 
+    /// A pause marker names its process by pid and start time: another process that got the pid later isn't it.
+    func testPauseMarkerNamesOneProcess() throws {
+        XCTAssertEqual(QEMU.startTime(stat: "4242 (qemu-system-aar) x) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 12 0 1000 0 0 0"), 1000)
+        let mine = try XCTUnwrap(QEMU.startTime(of: getpid()))
+        XCTAssertTrue(QEMU.pauseOwnerRuns("\(getpid()) \(mine)"))
+        XCTAssertFalse(QEMU.pauseOwnerRuns("\(getpid()) \(mine + 1)"), "the pid is taken, but by a process that started at another time")
+        XCTAssertFalse(QEMU.pauseOwnerRuns("\(getpid())"), "a marker without a start time proves nothing")
+        XCTAssertFalse(QEMU.pauseOwnerRuns(""))
+    }
+
     func testNothingToFreezeWithoutAnAgent() async throws {
         let frozen = await engine.freezeFilesystem(vmName())
         XCTAssertFalse(frozen)
@@ -553,6 +563,49 @@ final class BridgeSetupTests: XCTestCase {
         XCTAssertEqual(try BridgeSetup.objectPath(#"{"type":"o","data":["/org/freedesktop/NetworkManager/Checkpoint/3"]}"#),
                        "/org/freedesktop/NetworkManager/Checkpoint/3")
         XCTAssertThrowsError(try BridgeSetup.objectPath("Call failed: Access denied"))
+    }
+
+    /// `bridge-confirm` is open to the web UI's user through sudo: it keeps only the bridge that `bridge-add` noted
+    /// for the checkpoint, and never a name that bridge.conf reads as every bridge.
+    func testConfirmKeepsOnlyTheBridgeOfItsCheckpoint() throws {
+        XCTAssertTrue(BridgeSetup.validBridgeName("br0"))
+        XCTAssertFalse(BridgeSetup.validBridgeName("all"))
+        XCTAssertFalse(BridgeSetup.validBridgeName("ALL"))
+        XCTAssertFalse(BridgeSetup.validBridgeName("default"))
+        let config = FileManager.default.temporaryDirectory.appending(path: "bridge-\(UUID().uuidString).conf")
+        defer { try? FileManager.default.removeItem(at: config) }
+        XCTAssertThrowsError(try BridgeSetup.allowInQEMU("all", config: config))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: config.path))
+
+        let records = FileManager.default.temporaryDirectory.appending(path: "bridge-records-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: records) }
+        let checkpoint = "/org/freedesktop/NetworkManager/Checkpoint/7"
+        XCTAssertNil(BridgeSetup.recordedBridge(for: checkpoint, in: records))
+        try BridgeSetup.record(checkpoint: checkpoint, bridge: "br1", in: records)
+        XCTAssertEqual(BridgeSetup.recordedBridge(for: checkpoint, in: records), "br1")
+        XCTAssertNil(BridgeSetup.recordedBridge(for: "/org/freedesktop/NetworkManager/Checkpoint/8", in: records))
+        XCTAssertNil(BridgeSetup.recordedBridge(for: "/org/freedesktop/NetworkManager/Checkpoint/../7", in: records))
+        XCTAssertNil(BridgeSetup.recordedBridge(for: checkpoint, in: records, now: Date().addingTimeInterval(BridgeSetup.recordLifetime + 1)),
+                     "the checkpoint is gone by then, and its number may be another's")
+        BridgeSetup.forget(checkpoint: checkpoint, in: records)
+        XCTAssertNil(BridgeSetup.recordedBridge(for: checkpoint, in: records))
+    }
+
+    /// The web UI keeps a bridge by itself only when its request arrived at one of the bridge's addresses.
+    func testRequestsOverTheBridge() {
+        let addresses = ["192.168.1.5/24", "fd00::5/64"]
+        XCTAssertTrue(BridgeSetup.arrived(at: "192.168.1.5", over: addresses))
+        XCTAssertTrue(BridgeSetup.arrived(at: "::ffff:192.168.1.5", over: addresses), "an IPv4 client of a server listening on ::")
+        XCTAssertTrue(BridgeSetup.arrived(at: "FD00::5", over: addresses))
+        XCTAssertFalse(BridgeSetup.arrived(at: "127.0.0.1", over: addresses))
+        XCTAssertFalse(BridgeSetup.arrived(at: "192.168.1.50", over: addresses), "another interface's address")
+        XCTAssertFalse(BridgeSetup.arrived(at: nil, over: addresses))
+        XCTAssertFalse(BridgeSetup.arrived(at: "192.168.1.5", over: []))
+        let job = BridgeJob.Status(phase: .confirm, device: "end0", bridge: "br0", message: nil, addresses: addresses, secondsLeft: 50)
+        XCTAssertEqual(job.json(arrivedAt: "192.168.1.5")["overBridge"] as? Bool, true)
+        XCTAssertEqual(job.json(arrivedAt: "127.0.0.1")["overBridge"] as? Bool, false)
+        let done = BridgeJob.Status(phase: .done, device: "end0", bridge: "br0", message: nil, addresses: addresses, secondsLeft: nil)
+        XCTAssertTrue(done.json(arrivedAt: "192.168.1.5")["overBridge"] is NSNull)
     }
 
     func testAllowsTheBridgeForQEMU() throws {

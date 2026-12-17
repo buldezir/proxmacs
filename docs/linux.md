@@ -90,7 +90,8 @@ The bridge takes over the port's settings: DHCP or static addresses, DNS, routes
 so DHCP gives the host the same IPv4 address (an IPv6 address the host makes up itself may change, as it depends on
 the interface's name). The network drops for a few seconds. NetworkManager first saves a checkpoint
 of the port, and puts the old settings back by itself after a minute unless the bridge is kept: the web UI keeps it
-once the page reaches Proxmacs again over the bridge, and `bridge-add` asks in the terminal. A host that the change cut
+once the page reaches Proxmacs again over the bridge (a page open on the host itself, or over Wi-Fi, asks you
+instead), and `bridge-add` asks in the terminal. A host that the change cut
 off from the network comes back on its own. A kept bridge is allowed in `/etc/qemu/bridge.conf`, and stays across
 restarts (it outranks the port's old connection, which is left as it was).
 
@@ -107,7 +108,8 @@ To go back: `sudo nmcli connection delete br0 br0-port-end0` (the port's old con
   filesystems for consistent backups. On RHEL-like guests, Proxmacs lifts the agent's default block on running
   commands and SELinux's.
 - **Addresses**: a NAT VM's address comes from libvirt's DHCP leases, then the ARP table, then the guest agent.
-- **Display**: QEMU's own VNC server, on a socket only the web UI can open. Guests use a simple framebuffer
+- **Display**: QEMU's own VNC server, on a socket only your user can open, as are the VM's control and guest agent
+  sockets. Guests use a simple framebuffer
   (`ramfb`) that every kernel supports, the console of cloud images included.
 - **Serial console**: the guest's `hvc0`, as on macOS.
 - **Shared folders**: virtiofs, one `virtiofsd` per folder, mounted in the guest at `/mnt/shared/<name>`. Folder

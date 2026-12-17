@@ -125,9 +125,9 @@ wait_task "$(api -X POST $PMX/api/vms -d "$(jq -n --argjson keys "$keys" '{name:
 | `POST /api/update/check` | Checks for a new version in the background → `202` and the status; poll `GET /api/update` until `checking` is false |
 | `POST /api/update/install` | Installs the newest version → `202` and the status. Proxmacs quits and opens again (VMs keep running, running tasks are cut off) and every login session ends; an API key keeps working. Only the menubar app of a release build updates (`supported`) |
 | `GET /api/interfaces` | Network interfaces for bridging: `[{device, name, default}]`. On Linux, the bridges that hold a network card |
-| `GET /api/host/bridge` | Linux: whether a bridge can be set up for Bridged VMs: `{supported, reason, candidates: [{device, connection, addresses, default}], name, privileged, command, job}`. `job` is the last setup, `{phase, device, bridge, message, addresses, secondsLeft}`, with `phase` `applying`, `confirm`, `done`, `failed` or `undone` |
+| `GET /api/host/bridge` | Linux: whether a bridge can be set up for Bridged VMs: `{supported, reason, candidates: [{device, connection, addresses, default}], name, privileged, command, job}`. `job` is the last setup, `{phase, device, bridge, message, addresses, secondsLeft, overBridge}`, with `phase` `applying`, `confirm`, `done`, `failed` or `undone`. While `confirm`, `overBridge` says whether this request reached Proxmacs at one of the bridge's addresses |
 | `POST /api/host/bridge` | Linux: `{"device": "end0", "name": "br0"}` moves the port onto a new bridge → `202` and the job. The network drops for a few seconds; once `phase` is `confirm`, keep the bridge with `POST /api/host/bridge/confirm` within `secondsLeft`, or the host puts the old settings back (docs/linux.md) |
-| `POST /api/host/bridge/confirm` | Linux: keeps the bridge being set up → the job |
+| `POST /api/host/bridge/confirm` | Linux: keeps the bridge being set up → the job. Send it once the host answers over the bridge (`overBridge`) |
 | `GET /api/tasks` | Task log, newest first: `[{id, vm, title, status, message, progress, started, finished}]` |
 
 ### Images

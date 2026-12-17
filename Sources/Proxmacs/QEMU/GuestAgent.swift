@@ -91,7 +91,15 @@ enum GuestAgent {
         while true {
             let remaining = timeout - Date().timeIntervalSince(started)
             guard remaining > 0 else { throw ProxmacsError("\(path) didn't finish in \(vm) within \(Int(timeout)) s") }
-            let status = try await execute(vm, "guest-exec-status", arguments: ["pid": pid], timeout: remaining) as? [String: Any]
+            // Not as a poll, which gives up at once for a while after any call found the agent silent: the agent
+            // took this command, and returns its output only to this pid. One that is busy (freezing the guest
+            // for a backup) is asked again.
+            let status: [String: Any]?
+            do {
+                status = try await execute(vm, "guest-exec-status", arguments: ["pid": pid], timeout: remaining, polling: false) as? [String: Any]
+            } catch is Unreachable {
+                continue
+            }
             if status?["exited"] as? Bool == true {
                 func text(_ key: String) -> String {
                     (status?[key] as? String).flatMap { Data(base64Encoded: $0) }.map { String(decoding: $0, as: UTF8.self) } ?? ""

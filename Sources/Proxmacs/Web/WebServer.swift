@@ -7,7 +7,19 @@ import NIOCore
 import NIOSSL
 import Observation
 
-typealias WebContext = BasicWebSocketRequestContext
+/// Hummingbird's context for requests and WebSockets, which also keeps the address of this host that the request
+/// arrived at: on Linux, the web UI keeps a new bridge by itself only when it reaches Proxmacs over that bridge.
+struct WebContext: RequestContext, WebSocketRequestContext {
+    var coreContext: CoreRequestContextStorage
+    let webSocket: WebSocketHandlerReference<Self>
+    let localAddress: String?
+
+    init(source: ApplicationRequestContextSource) {
+        coreContext = .init(source: source)
+        webSocket = .init()
+        localAddress = source.channel.localAddress?.ipAddress
+    }
+}
 
 /// Proxmox-style web UI: HTTPS (self-signed) on :8006 by default, password login, JSON API,
 /// serial console over WebSocket. Runs inside the menubar app or `Proxmacs cli serve`.

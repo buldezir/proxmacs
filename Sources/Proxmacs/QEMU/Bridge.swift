@@ -85,6 +85,7 @@ enum BridgeSetup {
         for name in [device, bridge] where !validName(name) {
             throw ProxmacsError("\(name) isn't an interface name (letters, digits, -, _ and ., up to 15)")
         }
+        guard validBridgeName(bridge) else { throw ProxmacsError("A bridge can't be named \(bridge)") }
         if let reason = await unsupportedReason() { throw ProxmacsError(reason) }
         guard let nmcli else { throw ProxmacsError("nmcli not found") }
         guard !FileManager.default.fileExists(atPath: "/sys/class/net/\(bridge)") else { throw ProxmacsError("\(bridge) exists already") }
@@ -123,6 +124,7 @@ enum BridgeSetup {
             try await Shell.check(nmcli, ["--wait", "90", "connection", "up", "id", bridge], timeout: 120)
             let addresses = try await waitForAddress(bridge, ipv4: profile["ipv4.method"] != "disabled")
             _ = try await call("CheckpointAdjustRollbackTimeout", "ou", checkpoint, String(window))
+            try record(checkpoint: checkpoint, bridge: bridge)
             return Pending(checkpoint: checkpoint, bridge: bridge, device: device, addresses: addresses, seconds: window)
         } catch {
             _ = try? await call("CheckpointRollback", "o", checkpoint)
@@ -130,26 +132,64 @@ enum BridgeSetup {
         }
     }
 
-    /// Keeps a bridge that `add` set up, and lets QEMU's bridge helper use it.
+    /// Keeps a bridge that `add` set up, and lets QEMU's bridge helper use it. Only that bridge, and only with its
+    /// own checkpoint: sudo lets the web UI's user run this with any arguments.
     static func keep(checkpoint: String, bridge: String) async throws {
         guard getuid() == 0 else { throw ProxmacsError("Run it as root") }
-        guard validCheckpoint(checkpoint), validName(bridge) else { throw ProxmacsError("Usage: bridge-confirm <checkpoint> <bridge>") }
+        guard validCheckpoint(checkpoint), validBridgeName(bridge) else { throw ProxmacsError("Usage: bridge-confirm <checkpoint> <bridge>") }
+        guard recordedBridge(for: checkpoint) == bridge else {
+            throw ProxmacsError("\(bridge) isn't a bridge that bridge-add has just set up with that checkpoint")
+        }
         do {
             _ = try await call("CheckpointDestroy", "o", checkpoint)
         } catch {
             throw ProxmacsError("Too late: NetworkManager has already put the old settings back (\(error.localizedDescription))")
         }
+        forget(checkpoint: checkpoint)
         try allowInQEMU(bridge)
     }
 
     /// Puts the settings from before `add` back at once.
     static func undo(checkpoint: String) async throws {
         guard validCheckpoint(checkpoint) else { throw ProxmacsError("\(checkpoint) isn't a NetworkManager checkpoint") }
+        forget(checkpoint: checkpoint)
         _ = try await call("CheckpointRollback", "o", checkpoint)
+    }
+
+    // MARK: - Which bridge a checkpoint is for
+
+    /// Root's own note of the bridge each checkpoint of `add` is for, which `keep` goes by rather than by its
+    /// arguments. Only root can write under /run.
+    static let records = URL(fileURLWithPath: "/run/proxmacs-bridge", isDirectory: true)
+    /// A checkpoint is gone once its time to confirm is over, and NetworkManager numbers them again from 1 when it
+    /// restarts: a note older than this is about another checkpoint.
+    static let recordLifetime = TimeInterval(window + 15)
+
+    private static func recordFile(_ checkpoint: String, in directory: URL) -> URL {
+        directory.appending(path: (checkpoint as NSString).lastPathComponent)
+    }
+
+    static func record(checkpoint: String, bridge: String, in directory: URL = records) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try Data(bridge.utf8).write(to: recordFile(checkpoint, in: directory), options: .atomic)
+    }
+
+    static func recordedBridge(for checkpoint: String, in directory: URL = records, now: Date = Date()) -> String? {
+        let file = recordFile(checkpoint, in: directory)
+        guard validCheckpoint(checkpoint),
+              let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date,
+              now.timeIntervalSince(written) < recordLifetime, now.timeIntervalSince(written) > -5,
+              let bridge = try? String(contentsOf: file, encoding: .utf8), validBridgeName(bridge) else { return nil }
+        return bridge
+    }
+
+    static func forget(checkpoint: String, in directory: URL = records) {
+        try? FileManager.default.removeItem(at: recordFile(checkpoint, in: directory))
     }
 
     /// Adds `allow <bridge>` to /etc/qemu/bridge.conf unless it is allowed already.
     static func allowInQEMU(_ bridge: String, config: URL = URL(fileURLWithPath: "/etc/qemu/bridge.conf")) throws {
+        guard validBridgeName(bridge) else { throw ProxmacsError("A bridge can't be named \(bridge)") }
         let exists = FileManager.default.fileExists(atPath: config.path)
         if exists, QEMU.bridgeAllowed(bridge, config: config) { return }
         let text = exists ? try String(contentsOf: config, encoding: .utf8) : ""
@@ -237,6 +277,12 @@ enum BridgeSetup {
         name.range(of: #"^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$"#, options: .regularExpression) != nil
     }
 
+    /// A name for a bridge: an interface name, but not `all`, which /etc/qemu/bridge.conf takes for every bridge
+    /// (`allow all`), or `default`, which the kernel's settings keep for themselves.
+    static func validBridgeName(_ name: String) -> Bool {
+        validName(name) && !["all", "default"].contains(name.lowercased())
+    }
+
     static func validCheckpoint(_ path: String) -> Bool {
         path.range(of: #"^/org/freedesktop/NetworkManager/Checkpoint/[0-9]+$"#, options: .regularExpression) != nil
     }
@@ -276,6 +322,19 @@ enum BridgeSetup {
 
     static func unescape(_ value: String) -> String {
         terseFields(value).joined(separator: ":")
+    }
+
+    /// Whether a request that arrived at `local`, an address of this host, came in at one of a bridge's `addresses`
+    /// (`192.168.1.5/24`, as nmcli prints them). Not so for one to 127.0.0.1, or to another interface's address.
+    static func arrived(at local: String?, over addresses: [String]) -> Bool {
+        func plain(_ address: String) -> String {
+            // A server listening on :: sees IPv4 clients at ::ffff:192.168.1.5; a link-local address has its zone.
+            var host = address.lowercased()
+            if host.hasPrefix("::ffff:"), host.contains(".") { host.removeFirst("::ffff:".count) }
+            return String(host.split(separator: "%")[0])
+        }
+        guard let local, !local.isEmpty else { return false }
+        return addresses.contains { !$0.isEmpty && plain(String($0.split(separator: "/")[0])) == plain(local) }
     }
 
     /// `nmcli -g` prints several values of one field separated by ` | `.
@@ -353,8 +412,9 @@ enum BridgeSetup {
     }
 }
 
-/// The web UI's bridge setup: one at a time, run as root through sudo, and kept once the browser that started it
-/// reaches Proxmacs again, over the new bridge.
+/// The web UI's bridge setup: one at a time, run as root through sudo, and kept once a browser reaches Proxmacs
+/// again over the new bridge. A page that reaches it another way (on the host itself, over Wi-Fi) proves nothing
+/// about the bridge, so its user is asked.
 actor BridgeJob {
     static let shared = BridgeJob()
 
@@ -376,9 +436,11 @@ actor BridgeJob {
         var addresses: [String]
         var secondsLeft: Int?
 
-        var json: [String: Any] {
+        /// For a request that arrived at the address `local` of this host.
+        func json(arrivedAt local: String?) -> [String: Any] {
             ["phase": phase.rawValue, "device": device, "bridge": bridge, "message": message as Any? ?? NSNull(),
-             "addresses": addresses, "secondsLeft": secondsLeft as Any? ?? NSNull()]
+             "addresses": addresses, "secondsLeft": secondsLeft as Any? ?? NSNull(),
+             "overBridge": phase == .confirm ? BridgeSetup.arrived(at: local, over: addresses) as Any : NSNull()]
         }
     }
 
@@ -389,7 +451,7 @@ actor BridgeJob {
 
     func start(device: String, bridge: String) throws {
         if phase == .applying || phase == .confirm { throw ProxmacsError("A bridge is being set up already") }
-        guard BridgeSetup.validName(device), BridgeSetup.validName(bridge) else { throw ProxmacsError("Not an interface name") }
+        guard BridgeSetup.validName(device), BridgeSetup.validBridgeName(bridge) else { throw ProxmacsError("Not an interface name") }
         guard !FileManager.default.fileExists(atPath: "/sys/class/net/\(bridge)") else { throw ProxmacsError("\(bridge) exists already") }
         (phase, self.device, self.bridge, message, pending, deadline) = (.applying, device, bridge, nil, nil, nil)
         Task { await apply() }
@@ -417,7 +479,7 @@ actor BridgeJob {
         }
     }
 
-    /// The browser reached Proxmacs over the bridge: keep it.
+    /// The browser reached Proxmacs over the bridge, or its user said so: keep it.
     func confirm() async throws {
         guard phase == .confirm, let pending, !keeping else { return }
         keeping = true

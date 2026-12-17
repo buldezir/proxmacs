@@ -98,6 +98,12 @@ enum VMRunner {
             stop.clearMarker()
             var helpers: [Helper] = []
             do {
+                #if os(Linux)
+                // QEMU and virtiofsd make their sockets with the mode this leaves: only this user may connect to
+                // them (QMP controls the VM, the guest agent runs commands in the guest, virtiofsd serves a folder).
+                let mask = umask(0o077)
+                defer { umask(mask) }
+                #endif
                 let command = try tart.runCommand(meta: meta, os: os, serialPath: slavePath)
                 process.executableURL = URL(fileURLWithPath: command.executable)
                 process.arguments = command.arguments
