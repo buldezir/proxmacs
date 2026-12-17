@@ -1,6 +1,7 @@
-# Builds Proxmacs for Apple silicon, signed with Developer ID and notarized.
-# Pushing a tag like v0.2.0 publishes it as that tag's release, with the app's
-# update feed; running the workflow by hand only keeps them as run artifacts.
+# Builds Proxmacs for Apple silicon: the Mac app, signed with Developer ID and
+# notarized, and the archive for Linux on a Mac (arm64). Pushing a tag like
+# v0.2.0 publishes them as that tag's release, with the app's update feed;
+# running the workflow by hand only keeps them as run artifacts.
 name: Release
 
 on:
@@ -9,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version for the app, such as 0.2.0-test.1, to try its updates (a tag sets its own)
+        description: Version for the app and the Linux archive, such as 0.2.0-test.1, to try the app's updates (a tag sets its own)
         required: false
       bundle_id:
         description: Bundle ID for the app, such as dev.proxmacs.app.updatetest, so that test builds keep apart from the installed one
@@ -154,9 +155,48 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  linux:
+    name: Proxmacs for Linux
+    # Linux on Apple silicon is arm64.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7   # build-linux.sh packs the web UI
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build
+        run: |
+          # Tags set the version the binary reports; other runs are 0.1, as a
+          # build from source, unless started with a version.
+          v=$INPUT_VERSION
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then v=${GITHUB_REF_NAME#v}; fi
+          npm --prefix web ci --no-audit --no-fund && npm --prefix web run build
+          # In the swift:6.2-rhel-ubi9 image: its glibc 2.34 and unversioned
+          # libcurl make a binary for RHEL 9, Debian 12, Ubuntu 22.04 and
+          # newer.
+          # The checkout is the runner's, and the container's root builds it.
+          docker run --rm -v "$PWD:/src" -w /src -e VERSION="${v:-0.1}" swift:6.2-rhel-ubi9 \
+            bash -c 'git config --global --add safe.directory /src && dnf install -y -q zlib-devel && SKIP_WEB=1 ./scripts/build-linux.sh'
+          mkdir dist
+          cp build/proxmacs-*-linux-arm64.tar.gz dist/
+          ls -l dist
+          # The binary starts on a system that isn't the one it was built on.
+          tar -xzf dist/proxmacs-*-linux-arm64.tar.gz -C "$RUNNER_TEMP"
+          cat "$RUNNER_TEMP"/proxmacs-*/share/proxmacs/VERSION
+          PROXMACS_SUPPORT_DIR="$RUNNER_TEMP/data" "$RUNNER_TEMP"/proxmacs-*/bin/proxmacs storage
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [mac]
+    needs: [mac, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -177,6 +217,8 @@ jobs:
             Unzip it and drag `Proxmacs.app` into Applications before you open it: macOS runs an app opened where it was downloaded from a temporary copy, which can't update itself. If it says it can't be updated, quit it and run `xattr -dr com.apple.quarantine /Applications/Proxmacs.app`.
 
             It runs VMs with Tart, which has to come from Homebrew, for its bridged networking: `brew trust openai/tools && brew install openai/tools/tart`.
+
+            **Proxmacs for Linux** (`proxmacs-*-linux-arm64.tar.gz`) is for a Mac with Apple silicon that runs Linux, with QEMU/KVM. It is headless (the CLI and the web UI) and doesn't update itself: unpack a new archive and run its `install.sh` again. See [Proxmacs on Linux](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/docs/linux.md).
         run: |
           sums=$(sha256sum *) && echo "$sums" > SHA256SUMS
           # The app's update feed goes up last, so that an app that reads it

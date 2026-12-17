@@ -1,3 +1,4 @@
+#if os(macOS)
 import ServiceManagement
 import SwiftUI
 
@@ -221,3 +222,4 @@ struct MemoryGauge: View {
         String(format: "%.1f", Double(bytes) / 1_073_741_824)
     }
 }
+#endif

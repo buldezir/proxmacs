@@ -6,7 +6,9 @@ import { useToast } from '../../components/Toasts';
 import { ActionButton, Empty, Field, Panel, Segmented, Spinner } from '../../components/ui';
 import { fmtBytes, fmtMemMB } from '../../format';
 import { useApp } from '../../store';
+import { usePlatform } from '../../platform';
 import type { VM } from '../../types';
+import { BridgeHint } from '../host/BridgeDialog';
 
 /** Memory in MB, in 256 MB steps from 512 MB up to the host's RAM. */
 export function MemoryField({ value, onChange, hostBytes }: { value: string; onChange: (value: string) => void; hostBytes?: number }) {
@@ -21,6 +23,7 @@ export function MemoryField({ value, onChange, hostBytes }: { value: string; onC
 
 export function HardwareView({ vm, navigate }: { vm: VM; navigate: Navigate }) {
   const app = useApp();
+  const platform = usePlatform();
   const { toast, report } = useToast();
   const server = {
     cpus: String(vm.cpus ?? 2),
@@ -83,7 +86,7 @@ export function HardwareView({ vm, navigate }: { vm: VM; navigate: Navigate }) {
                 <span>Network</span>
                 <Segmented name="mode" value={f.mode} onChange={(mode) => set({ mode })}
                   options={[['bridged', 'Bridged', !app.interfaces.length], ['nat', 'NAT']]} />
-                <span className="hint">The MAC address stays the same.</span>
+                <span className="hint">The MAC address stays the same.{platform.linux && <BridgeHint />}</span>
               </div>
               {f.mode === 'bridged' && (
                 <Field label="Interface">
@@ -101,7 +104,9 @@ export function HardwareView({ vm, navigate }: { vm: VM; navigate: Navigate }) {
                 </label>
                 <span className="hint">
                   {app.host?.nestedVirtualization === false
-                    ? 'Needs Apple M3 or later and macOS 15.'
+                    ? (platform.linux
+                      ? 'This host’s KVM has no nested virtualization (it needs Apple M3 or later, and kvm-arm.mode=nested).'
+                      : 'Needs Apple M3 or later and macOS 15.')
                     : 'Lets the guest run its own VMs (KVM, /dev/kvm).'}
                 </span>
               </div>
@@ -201,6 +206,7 @@ function DisksPanel({ vm }: { vm: VM }) {
 
 function SharesPanel({ vm }: { vm: VM }) {
   const app = useApp();
+  const platform = usePlatform();
   const { toast, report } = useToast();
   const [name, setName] = useState('');
   const [path, setPath] = useState('');
@@ -234,7 +240,7 @@ function SharesPanel({ vm }: { vm: VM }) {
     <Panel title="Shared folders" narrow>
       {vm.shares.length > 0 && (
         <table className="table">
-          <thead><tr><th>In the guest</th><th>Folder on this Mac</th><th /></tr></thead>
+          <thead><tr><th>In the guest</th><th>Folder on {platform.machine}</th><th /></tr></thead>
           <tbody>
             {vm.shares.map((s) => (
               <tr key={s.name}>
@@ -252,9 +258,9 @@ function SharesPanel({ vm }: { vm: VM }) {
       <form onSubmit={add} className={vm.shares.length ? 'spaced' : undefined}>
         <fieldset disabled={!stopped || busy}>
           <div className="form-row">
-            <Field label="Name"><input type="text" required pattern="[A-Za-z0-9][A-Za-z0-9_.\-]{0,62}" placeholder="projects"
+            <Field label="Name"><input type="text" required pattern={platform.linux ? '[A-Za-z0-9][A-Za-z0-9_.\\-]{0,35}' : '[A-Za-z0-9][A-Za-z0-9_.\\-]{0,62}'} placeholder="projects"
               autoComplete="off" spellCheck={false} value={name} onChange={(e) => setName(e.target.value)} /></Field>
-            <Field label="Folder on this Mac" className="grow"><input type="text" required placeholder="~/Projects" autoComplete="off"
+            <Field label={`Folder on ${platform.machine}`} className="grow"><input type="text" required placeholder="~/Projects" autoComplete="off"
               spellCheck={false} value={path} onChange={(e) => setPath(e.target.value)} /></Field>
             <label className="check tall">
               <input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} />

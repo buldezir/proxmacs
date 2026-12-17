@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(NetFS)
 import NetFS
+#endif
 
 struct SMBLocation: Hashable {
     var host: String
@@ -32,6 +34,42 @@ struct SMBLocation: Hashable {
     }
 }
 
+#if os(Linux)
+/// Finds the share's mount. Mounting SMB on Linux takes root (mount.cifs) or a desktop session (GVfs), neither of
+/// which a user service has: the administrator mounts the share (fstab, a systemd mount unit), or the user does in
+/// their file manager, and Proxmacs uses that mount.
+enum SMBMount {
+    static func withMount<T>(_ location: SMBLocation, password _: String?, _ body: (URL) async throws -> T) async throws -> T {
+        guard let mount = existingMount(location) else {
+            throw ProxmacsError("//\(location.host)/\(location.share) is not mounted on this host. Mount it first: for example an /etc/fstab line with type cifs and a credentials file, or open it in your file manager (GVfs).")
+        }
+        return try await body(mount)
+    }
+
+    static func existingMount(_ location: SMBLocation, mounts: [Storage.Mount] = Storage.mounts(),
+                              gvfs: URL = URL(fileURLWithPath: "/run/user/\(getuid())/gvfs")) -> URL? {
+        // CIFS: the source is //host/share (the share's name as the server spells it).
+        for mount in mounts where ["cifs", "smb3"].contains(mount.fileSystem) {
+            let parts = mount.source.drop { $0 == "/" }.split(separator: "/", maxSplits: 1)
+            guard parts.count == 2, parts[0].lowercased() == location.host.lowercased(),
+                  parts[1].lowercased() == location.share.lowercased() else { continue }
+            return URL(fileURLWithPath: mount.mountPoint, isDirectory: true)
+        }
+        // GVfs: smb-share:server=host,share=share[,user=…]
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: gvfs.path)) ?? []
+        for entry in entries where entry.hasPrefix("smb-share:") {
+            let fields = Dictionary(entry.dropFirst("smb-share:".count).split(separator: ",").compactMap { field -> (String, String)? in
+                let pair = field.split(separator: "=", maxSplits: 1)
+                return pair.count == 2 ? (String(pair[0]), String(pair[1]).removingPercentEncoding ?? String(pair[1])) : nil
+            }, uniquingKeysWith: { a, _ in a })
+            if fields["server"]?.lowercased() == location.host.lowercased(), fields["share"]?.lowercased() == location.share.lowercased() {
+                return gvfs.appending(path: entry, directoryHint: .isDirectory)
+            }
+        }
+        return nil
+    }
+}
+#else
 /// Mounts SMB shares via NetFS (no UI), reusing an existing mount of the same share if present.
 enum SMBMount {
     static func withMount<T>(_ location: SMBLocation, password: String?, _ body: (URL) async throws -> T) async throws -> T {
@@ -85,3 +123,4 @@ enum SMBMount {
         }.value
     }
 }
+#endif

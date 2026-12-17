@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import NIOCore
 import NIOHTTP1
 import NIOHTTP2

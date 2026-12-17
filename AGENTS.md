@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Proxmacs: a menubar VM manager for Apple Silicon. It is Swift 6.2 (SwiftPM, Swift 6 language mode, macOS 26+) and shells out to the Homebrew `tart`
-binary. A React web UI lives in `web/`. See README.md for features, the CLI and the on-disk layout.
+binary. A React web UI lives in `web/`. See README.md for features, the CLI and the on-disk layout. The same code also
+builds for Linux, where it runs headless with QEMU/KVM (docs/linux.md).
 
 ## Build and check
 
@@ -13,9 +14,18 @@ npm --prefix web run build                 # typecheck + bundle into web/dist (a
 
 Run both `swift test` and the web build before you finish a change.
 
+`.github/workflows/ci.yml` runs them on pull requests: `swift build && swift test` on macOS (`xcode-27`) and on Linux
+(arm64, in the `swift:6.2` container), and the web build. It packages nothing; artifacts come from a release. A
+container's disk is an overlay and it has no macOS tools: tests that need either skip themselves there.
+
+A change to shared code must still build on Linux: `swift build && swift test` there too (any Swift 6.2+, zlib's
+headers and `xorriso` installed), or in the `swift:6.2` container. `./scripts/build-linux.sh` makes the release
+archive (docs/linux.md).
+
 ## Releases
 
-`.github/workflows/release.yml` runs on `v*` tags, on the `xcode-27` runner:
+`.github/workflows/release.yml` runs on `v*` tags (the app on the `xcode-27` runner, the Linux archive on
+`ubuntu-24.04-arm`):
 
 - `build-app.sh` builds the app with the tag as `VERSION`, and as `BUILD`, a build number that only grows (`0.3.0-beta.2` →
   30002, `0.3.0` → 30099), which Sparkle compares. A local build is version `0.1`, and doesn't update.
@@ -27,6 +37,8 @@ Run both `swift test` and the web build before you finish a change.
   (`SPARKLE_PRIVATE_KEY`, checked against the app's `SUPublicEDKey`) and the release's notes up to its `## Downloads`,
   if the release is written by then. The release job uploads `Proxmacs-macOS-arm64.zip` and `SHA256SUMS`, then the
   feed, which `SUFeedURL` reads from the latest release.
+- The `linux` job runs `scripts/build-linux.sh` in `swift:6.2-rhel-ubi9` (glibc 2.34), with the tag as `VERSION`, and
+  the release job uploads `proxmacs-<version>-linux-arm64.tar.gz` with the app.
 - A tag without the secrets fails. A run by hand without them signs ad hoc and keeps the zip as a run artifact. An ad
   hoc build has no hardened runtime, under which it couldn't load Sparkle.framework. A run by hand takes a `version`,
   such as `0.2.0-test.1`, to build an app that offers and takes updates, and a `bundle_id`, such as
@@ -61,7 +73,21 @@ gh secret set SPARKLE_PRIVATE_KEY < ~/sparkle/private-key
   - `Web/`: Hummingbird server, `/api/*` and auth.
   - `UI/`: SwiftUI menubar.
 - `web/src/`: React 19 + TS, with no UI library; styles are in `app.css`.
-- `scripts/`: build, uninstall, icon and screenshot generators.
+- `scripts/`: build, uninstall, icon and screenshot generators; `scripts/linux/` holds the Linux installer and unit.
+
+## Linux
+
+One module for both platforms, with `#if os(Linux)` / `#if os(macOS)`, rather than a separate core target:
+
+- `Platform/Platform.swift` picks the engine and the per-VM service: `Engine` is `Tart` or `QEMU` (`QEMU/`), and
+  `VMService` is `LaunchAgent` or `SystemdUnit`. Code that both share calls them through those names.
+- `QEMU/` builds QEMU's command line (`QEMUCommand.swift`), talks QMP and qemu-guest-agent over unix sockets, and finds
+  EDK2 firmware. `VMRunner` supervises QEMU as it does `tart run`.
+- macOS-only frameworks have Linux stand-ins: swift-crypto for CryptoKit, `FoundationNetworking` for URLSession,
+  `Glibc` for Darwin, `/proc` for host and process metrics, the C shims (`FICLONE` reflinks, `openpty`, raw inflate)
+  for clonefile, util.h and Compression. The menubar (`UI/`), Sparkle and NetFS are macOS-only.
+- Foundation's `FileManager.replaceItemAt` fails on Linux and loses the new file: replace a file with `rename(2)`.
+- Linux-only tests are in `LinuxTests.swift`.
 
 ## Testing without touching real data
 

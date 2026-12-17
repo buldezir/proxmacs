@@ -41,6 +41,18 @@ struct VolumeInfo {
     var totalBytes: Int64
 
     var isAPFS: Bool { fileSystem == "apfs" }
+
+    /// Whether VM disks and backups can live here: sparse files and instant clones (APFS), or on Linux sparse files
+    /// at least (instant clones on Btrfs, XFS and bcachefs; full sparse copies on ext4).
+    var isSupported: Bool {
+        #if os(Linux)
+        Self.linuxFileSystems.contains(fileSystem)
+        #else
+        isAPFS
+        #endif
+    }
+
+    static let linuxFileSystems: Set<String> = ["btrfs", "xfs", "bcachefs", "ext4", "ext3", "f2fs", "zfs"]
 }
 
 /// Custom storage locations live on external drives that can be disconnected. Each one carries a
@@ -73,9 +85,9 @@ enum Storage {
         lock.withLock { cachedStamp = .none }
     }
 
-    /// `TART_HOME` in the environment wins over the setting (development and testing).
+    /// `TART_HOME` (Linux: `PROXMACS_VM_STORAGE`) in the environment wins over the setting (development and testing).
     static var tartHomeOverridden: Bool {
-        !(ProcessInfo.processInfo.environment["TART_HOME"] ?? "").isEmpty
+        !(ProcessInfo.processInfo.environment[Paths.vmStorageVariable] ?? "").isEmpty
     }
 
     static func custom(_ kind: StorageKind) -> String? {
@@ -114,6 +126,97 @@ enum Storage {
 
     // MARK: Volumes
 
+    #if os(Linux)
+    /// A line of /proc/self/mountinfo.
+    struct Mount: Equatable {
+        var mountPoint: String
+        var fileSystem: String
+        var source: String
+        var readOnly: Bool
+    }
+
+    /// `36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue`: the mount point is the fifth
+    /// field, the type and source follow the `-`. Spaces in paths are escaped as \040.
+    static func mounts(_ text: String? = nil) -> [Mount] {
+        let text = text ?? (try? String(contentsOfFile: "/proc/self/mountinfo", encoding: .utf8)) ?? ""
+        func unescape(_ field: Substring) -> String {
+            var result = ""
+            var rest = field[...]
+            while let slash = rest.firstIndex(of: "\\") {
+                result += rest[..<slash]
+                let code = rest[rest.index(after: slash)...].prefix(3)
+                if code.count == 3, let value = UInt8(code, radix: 8) {
+                    result.append(Character(UnicodeScalar(value)))
+                    rest = rest[rest.index(slash, offsetBy: 4)...]
+                } else {
+                    result.append("\\")
+                    rest = rest[rest.index(after: slash)...]
+                }
+            }
+            return result + rest
+        }
+        return text.split(separator: "\n").compactMap { line in
+            let fields = line.split(separator: " ")
+            guard fields.count > 9, let dash = fields.firstIndex(of: "-"), dash + 2 < fields.count else { return nil }
+            return Mount(mountPoint: unescape(fields[4]), fileSystem: String(fields[dash + 1]), source: unescape(fields[dash + 2]),
+                         readOnly: fields[5].split(separator: ",").contains("ro"))
+        }
+    }
+
+    /// The mount that `path` is on: the deepest mount point above it, and the last mounted there. A systemd
+    /// automount (`x-systemd.automount`) leaves its autofs trigger under the filesystem it mounted on the same
+    /// directory.
+    static func mount(holding path: String, in mounts: [Mount]) -> Mount? {
+        mounts.reversed().filter { path == $0.mountPoint || $0.mountPoint == "/" || path.hasPrefix($0.mountPoint + "/") }
+            .max { $0.mountPoint.count < $1.mountPoint.count }
+    }
+
+    /// The volume holding `url` (or its nearest existing ancestor).
+    static func volume(containing url: URL) -> VolumeInfo? {
+        var existing = url.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: existing.path), existing.path != "/" {
+            existing.deleteLastPathComponent()
+        }
+        guard let mount = mount(holding: canonical(existing).path, in: mounts()) else { return nil }
+        var fs = statvfs()
+        guard statvfs(existing.path, &fs) == 0 else { return nil }
+        let removable = isRemovable(mount.source)
+        return VolumeInfo(
+            path: mount.mountPoint,
+            name: mount.mountPoint == "/" ? "System disk" : (mount.mountPoint as NSString).lastPathComponent,
+            fileSystem: mount.fileSystem,
+            isInternal: !removable,
+            ejectable: removable,
+            freeBytes: Int64(fs.f_bavail) * Int64(fs.f_frsize),
+            totalBytes: Int64(fs.f_blocks) * Int64(fs.f_frsize)
+        )
+    }
+
+    /// A USB or other removable disk: /sys says so for the disk, or the partition's disk, or its path goes through USB.
+    private static func isRemovable(_ source: String) -> Bool {
+        guard source.hasPrefix("/dev/") else { return false }
+        let device = (URL(fileURLWithPath: source).resolvingSymlinksInPath().path as NSString).lastPathComponent
+        let sysfs = URL(fileURLWithPath: "/sys/class/block/\(device)").resolvingSymlinksInPath()
+        if sysfs.path.contains("/usb") { return true }
+        for dir in [sysfs, sysfs.deletingLastPathComponent()] {
+            if let value = try? String(contentsOf: dir.appending(path: "removable"), encoding: .utf8) {
+                return value.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+            }
+        }
+        return false
+    }
+
+    /// Mounted, writable local disks other than the system's: what desktops mount under /media and /run/media, and
+    /// what an administrator mounts under /mnt and /srv.
+    static func externalVolumes() -> [VolumeInfo] {
+        var seen: Set<String> = []
+        return mounts().filter { mount in
+            ["/media/", "/run/media/", "/mnt/", "/srv/"].contains { mount.mountPoint.hasPrefix($0) }
+                && mount.source.hasPrefix("/dev/") && !mount.readOnly && seen.insert(mount.mountPoint).inserted
+        }.compactMap { volume(containing: URL(fileURLWithPath: $0.mountPoint, isDirectory: true)) }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+    #else
     /// The volume holding `url` (or its nearest existing ancestor).
     static func volume(containing url: URL) -> VolumeInfo? {
         var existing = url.standardizedFileURL
@@ -154,6 +257,7 @@ enum Storage {
             return volume(containing: url)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
+    #endif
 
     // MARK: Choosing a location
 
@@ -178,14 +282,23 @@ enum Storage {
     /// be empty, or already be a Proxmacs storage of the same kind (e.g. reconnecting a drive).
     static func validate(_ path: String, for kind: StorageKind) throws -> URL {
         let expanded = (path.trimmingCharacters(in: .whitespaces) as NSString).expandingTildeInPath
-        guard expanded.hasPrefix("/") else { throw ProxmacsError("Enter an absolute path, e.g. /Volumes/External/Proxmacs/\(kind == .vms ? "VMs" : "Backups")") }
+        #if os(Linux)
+        let example = "/mnt/data/Proxmacs/\(kind == .vms ? "VMs" : "Backups")"
+        #else
+        let example = "/Volumes/External/Proxmacs/\(kind == .vms ? "VMs" : "Backups")"
+        #endif
+        guard expanded.hasPrefix("/") else { throw ProxmacsError("Enter an absolute path, e.g. \(example)") }
         let url = canonical(URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL)
         guard let volume = volume(containing: url) else { throw ProxmacsError("Cannot inspect \(url.path)") }
         guard url.path != volume.path, url.path != "/" else {
             throw ProxmacsError("Choose a folder on the drive, not the drive itself (e.g. \(volume.path == "/" ? "" : volume.path)/Proxmacs)")
         }
-        guard volume.isAPFS else {
+        guard volume.isSupported else {
+            #if os(Linux)
+            throw ProxmacsError("\(volume.name) is formatted as \(volume.fileSystem). VM disks and backups need a Linux filesystem with sparse files: Btrfs or XFS (instant clones), or ext4.")
+            #else
             throw ProxmacsError("\(volume.name) is formatted as \(volume.fileSystem). VM disks and backups need APFS (sparse files and instant clones); reformat the drive as APFS in Disk Utility.")
+            #endif
         }
         for other in StorageKind.allCases where other != kind {
             let otherPath = canonical(Storage.url(other)).path
@@ -208,9 +321,16 @@ enum Storage {
                 guard contents.isEmpty else { throw ProxmacsError("\(url.path) is not empty. Choose an empty or new folder.") }
             }
         }
+        #if os(Linux)
+        // A disk mounted by the administrator belongs to root; the folder on it may be the user's.
+        var parent = url
+        while !FileManager.default.fileExists(atPath: parent.path), parent.path != "/" { parent.deleteLastPathComponent() }
+        guard access(parent.path, W_OK) == 0 else { throw ProxmacsError("\(parent.path) is not writable") }
+        #else
         guard access(volume.path == "/" ? Paths.home.path : volume.path, W_OK) == 0 else {
             throw ProxmacsError("\(volume.name) is not writable")
         }
+        #endif
         return url
     }
 

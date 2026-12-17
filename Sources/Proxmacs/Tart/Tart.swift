@@ -64,9 +64,17 @@ enum GuestOS: String, Codable, Sendable {
     static let noSudoStatus: Int32 = 99
 }
 
+#if os(macOS)
 /// Thin wrapper around the official (entitlement-signed) `tart` binary.
 struct Tart {
     let path: String
+
+    /// How messages and the run log name the engine.
+    static let displayName = "tart"
+    /// The engine's name for the API (`engine` in /api/host).
+    static let productName = "Tart"
+    /// Why the engine is missing, for errors.
+    static let missingMessage = "Tart is not installed (brew install openai/tools/tart)"
 
     static func locate() -> Tart? {
         var candidates = ["/opt/homebrew/bin/tart", "/usr/local/bin/tart"]
@@ -154,4 +162,21 @@ struct Tart {
         try Storage.require(.vms)
         return try await Shell.run(path, ["exec", name] + command, timeout: timeout, environment: Self.environment)
     }
+
+    /// Freezes a running Linux guest's root filesystem through the agent, after a sync; returns whether it is
+    /// frozen. macOS has no freeze: its guest only syncs.
+    func freezeFilesystem(_ name: String) async -> Bool {
+        guard (try? await exec(name, ["sync"]))?.succeeded == true, GuestOS.of(name) != .darwin else { return false }
+        return (try? await exec(name, ["fsfreeze", "--freeze", "/"]))?.succeeded == true
+    }
+
+    func thawFilesystem(_ name: String) async -> Bool {
+        (try? await exec(name, ["fsfreeze", "--unfreeze", "/"], timeout: 15))?.succeeded == true
+    }
+
+    /// The `tart run` that VMRunner supervises.
+    func runCommand(meta: VMMeta, os: GuestOS?, serialPath: String) throws -> (executable: String, arguments: [String]) {
+        (path, LaunchAgent.tartRunArguments(meta: meta, os: os, serialPath: serialPath))
+    }
 }
+#endif

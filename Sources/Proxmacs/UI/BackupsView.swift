@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 
 struct BackupsView: View {
@@ -95,3 +96,4 @@ struct BackupsView: View {
         }
     }
 }
+#endif

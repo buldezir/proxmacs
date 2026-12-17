@@ -5,6 +5,7 @@ import { Badge, Field, KV, Loading, Meter, Panel, Spinner } from '../../componen
 import { fmtBytes, plural } from '../../format';
 import { usePoller } from '../../hooks';
 import { useApp } from '../../store';
+import { usePlatform } from '../../platform';
 import type { StorageKind, StorageStatus, Volume } from '../../types';
 
 const LABELS: Record<StorageKind, { title: string; noun: string; folder: string }> = {
@@ -14,6 +15,7 @@ const LABELS: Record<StorageKind, { title: string; noun: string; folder: string 
 
 export function StorageView() {
   const { storage, reloadStorage } = useApp();
+  const platform = usePlatform();
   usePoller(reloadStorage, 3000);
   if (!storage) return <Loading what="Loading storage…" />;
   return (
@@ -27,11 +29,13 @@ export function StorageView() {
       </div>
       <div className="muted small prose">
         <p>
-          VM disks and local backups can live on an external drive formatted as APFS; settings, cloud-init seeds and logs stay on this Mac.
+          {platform.linux
+            ? 'VM disks and local backups can live on another disk (Btrfs or XFS for instant clones, or ext4); settings, cloud-init seeds and logs stay on this host.'
+            : 'VM disks and local backups can live on an external drive formatted as APFS; settings, cloud-init seeds and logs stay on this Mac.'}
           Backups are instant clones when they share a drive with the VMs, and copies otherwise (the VM is frozen only for the clone).
         </p>
         <p>
-          While a drive is disconnected its VMs show as <em>offline</em> and nothing is written in its place. VMs that start on login wait
+          While a drive is disconnected its VMs show as <em>offline</em> and nothing is written in its place. VMs that start {platform.autostartWhen} wait
           a few minutes for the drive to appear. Shut VMs down before ejecting the drive.
         </p>
       </div>
@@ -74,14 +78,18 @@ function StoragePanel({ kind, status }: { kind: StorageKind; status: StorageStat
 
 type Choice = { type: 'default' } | { type: 'volume'; volume: Volume } | { type: 'custom' };
 
+/** Whether a volume can hold VM storage; servers before Linux support only report the file system. */
+const usable = (v: Volume) => v.supported ?? v.fileSystem === 'apfs';
+
 function MoveForm({ kind, status, onDone }: { kind: StorageKind; status: StorageStatus; onDone: () => void }) {
   const app = useApp();
+  const platform = usePlatform();
   const confirm = useConfirm();
   const { report } = useToast();
   const location = status[kind];
   const label = LABELS[kind];
   const suggested = (v: Volume) => `${v.path}/Proxmacs/${label.folder}`;
-  const firstAPFS = status.volumes.find((v) => v.fileSystem === 'apfs');
+  const firstAPFS = status.volumes.find(usable);
   const [choice, setChoice] = useState<Choice>(
     firstAPFS ? { type: 'volume', volume: firstAPFS } : location.default ? { type: 'custom' } : { type: 'default' });
   const [path, setPath] = useState(firstAPFS ? suggested(firstAPFS) : '');
@@ -123,17 +131,19 @@ function MoveForm({ kind, status, onDone }: { kind: StorageKind; status: Storage
         <label className={`radio-row${location.default ? ' disabled' : ''}`}>
           <input type="radio" name={`${kind}-dest`} checked={choice.type === 'default'} disabled={location.default}
             onChange={() => choose({ type: 'default' })} />
-          <span><strong>This Mac</strong> <span className="muted">(default){location.default ? ' — current' : ''}</span></span>
+          <span><strong>{platform.Machine}</strong> <span className="muted">(default){location.default ? ' — current' : ''}</span></span>
         </label>
         {status.volumes.map((v) => {
-          const apfs = v.fileSystem === 'apfs';
+          const apfs = usable(v);
           return (
             <label key={v.path} className={`radio-row${apfs ? '' : ' disabled'}`}>
               <input type="radio" name={`${kind}-dest`} disabled={!apfs}
                 checked={choice.type === 'volume' && choice.volume.path === v.path} onChange={() => choose({ type: 'volume', volume: v })} />
               <span>
                 <strong>{v.name}</strong> <span className="muted">{v.fileSystem.toUpperCase()} · {fmtBytes(v.freeBytes)} free of {fmtBytes(v.totalBytes)}</span>
-                {!apfs && <div className="hint">Needs APFS: reformat the drive in Disk Utility to use it.</div>}
+                {!apfs && <div className="hint">{platform.linux
+                  ? 'Needs a Linux filesystem with sparse files: Btrfs or XFS (instant clones), or ext4.'
+                  : 'Needs APFS: reformat the drive in Disk Utility to use it.'}</div>}
               </span>
             </label>
           );

@@ -4,11 +4,13 @@ import { Modal } from '../../components/Modal';
 import { useToast } from '../../components/Toasts';
 import { Field, Segmented, Spinner } from '../../components/ui';
 import { useApp } from '../../store';
+import { usePlatform } from '../../platform';
 import type { VM } from '../../types';
 
 /** Copies a VM or template under a new name; a static address has to change, or the two VMs would clash. */
 export function CloneDialog({ vm, onClose }: { vm: VM; onClose: () => void }) {
   const app = useApp();
+  const platform = usePlatform();
   const { report } = useToast();
   const taken = new Set(app.vms.map((v) => v.name));
   const base = vm.template ? vm.name.replace(/-?template$/, '') || vm.name : `${vm.name}-clone`;
@@ -45,7 +47,7 @@ export function CloneDialog({ vm, onClose }: { vm: VM; onClose: () => void }) {
       <form onSubmit={submit}>
         <div className="modal-body stack">
           <p className="muted">
-            Disks are copied as instant APFS clones and take space only as they diverge. The clone gets a new MAC address
+            Disks are copied as {platform.clones} and take space only as they diverge. The clone gets a new MAC address
             {vm.os === 'darwin'
               ? ' and serial number, and on its first boot its own host name and new SSH host keys.'
               : ', and on its first boot new SSH host keys and machine-id.'}

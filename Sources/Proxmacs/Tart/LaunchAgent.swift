@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// Each VM runs under its own user LaunchAgent, so VMs outlive the menubar app and can start at
@@ -5,7 +6,7 @@ import Foundation
 /// serial console and supervises `tart run`.
 enum LaunchAgent {
     static func label(_ vm: String) -> String { "dev.proxmacs.vm.\(vm)" }
-    static func plistURL(_ vm: String) -> URL { Paths.launchAgents.appending(path: "\(label(vm)).plist") }
+    static func fileURL(_ vm: String) -> URL { Paths.launchAgents.appending(path: "\(label(vm)).plist") }
 
     private static var domain: String { "gui/\(getuid())" }
     private static let launchctl = "/bin/launchctl"
@@ -36,24 +37,13 @@ enum LaunchAgent {
         return args
     }
 
-    /// Written by `start`, so the runner can tell a start from the UI from a start at login.
-    static func manualStartMarker(_ vm: String) -> URL { Paths.vmDir(vm).appending(path: "manual-start") }
-
-    /// Written by `Tart.stop`, so the runner can tell a stop from Proxmacs from a crash.
-    static func stopMarker(_ vm: String) -> URL { Paths.vmDir(vm).appending(path: "stop-requested") }
-
-    /// This binary (menubar app or CLI build), which provides `cli run-vm`.
-    static var selfExecutable: String {
-        Bundle.main.executablePath ?? ProcessInfo.processInfo.arguments[0]
-    }
-
     static func write(tart: Tart, meta: VMMeta) throws {
         var env = [
             "HOME": Paths.home.path,
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "NSUnbufferedIO": "YES",
         ]
-        for key in ["TART_HOME", "PROXMACS_SUPPORT_DIR"] {
+        for key in [Paths.vmStorageVariable, "PROXMACS_SUPPORT_DIR"] {
             if let value = ProcessInfo.processInfo.environment[key] { env[key] = value }
         }
 
@@ -68,7 +58,7 @@ enum LaunchAgent {
             "StandardErrorPath": Paths.runLog(meta.name).path,
         ]
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-        try data.write(to: plistURL(meta.name), options: .atomic)
+        try data.write(to: fileURL(meta.name), options: .atomic)
     }
 
     static func isLoaded(_ vm: String) async -> Bool {
@@ -84,7 +74,7 @@ enum LaunchAgent {
         var lastError: Error?
         for _ in 0..<5 {
             do {
-                try await Shell.check(launchctl, ["bootstrap", domain, plistURL(vm).path])
+                try await Shell.check(launchctl, ["bootstrap", domain, fileURL(vm).path])
                 lastError = nil
                 break
             } catch {
@@ -104,6 +94,7 @@ enum LaunchAgent {
 
     static func remove(_ vm: String) async {
         await unload(vm)
-        try? FileManager.default.removeItem(at: plistURL(vm))
+        try? FileManager.default.removeItem(at: fileURL(vm))
     }
 }
+#endif

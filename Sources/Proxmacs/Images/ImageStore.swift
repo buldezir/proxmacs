@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 enum ImageError: LocalizedError {
     case wrongArchitecture(String)
@@ -102,7 +105,10 @@ enum ImageStore {
         case .url(let url):
             return url
         case .index(let index, let pattern):
-            let (data, response) = try await URLSession.shared.data(from: index)
+            // A local mirror (and the tests): URLSession on Linux reads no file URLs.
+            let (data, response) = index.isFileURL
+                ? (try Data(contentsOf: index), nil)
+                : try await URLSession.shared.data(from: index)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 throw ProxmacsError("Cannot list \(index.absoluteString): HTTP \(http.statusCode)")
             }
@@ -131,7 +137,8 @@ enum ImageStore {
             try await convert(source, to: destination) { report("Converting qcow2 → raw… \(percent($0))", $0) }
         } else {
             report("Copying image…", nil)
-            try FileManager.default.copyItem(at: source, to: destination)  // APFS clone when possible
+            // A clone (APFS, or a reflink on Linux) when possible, else a sparse copy.
+            try FileCopy.copy(source, to: destination)
         }
         return destination
     }
@@ -151,6 +158,8 @@ enum ImageStore {
     }
 
     static func agentPackages(report: @escaping ImageReport) async throws -> [URL] {
+        // The guest installs qemu-guest-agent from its distribution (CloudInitSeed.provisionScript).
+        if CloudInitSeed.Agent.host == .qemu { return [] }
         for package in agentPackages where !FileManager.default.fileExists(atPath: package.file.path) {
             try await Downloader.download(package.url, to: package.file) {
                 report("Downloading guest agent (.\(package.file.pathExtension))… \(percent($0))", $0)

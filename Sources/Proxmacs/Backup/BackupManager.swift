@@ -17,10 +17,10 @@ struct BackupInfo: Identifiable, Hashable {
     var name: String { url.lastPathComponent }
 }
 
-/// Backups are APFS clones of Tart's VM files: instant and copy-on-write when backups share the
+/// Backups are APFS clones (Linux: reflinks, on Btrfs or XFS) of the engine's VM files: instant and copy-on-write when backups share the
 /// VM storage volume. When they don't (e.g. backups on an external drive), the files are cloned to a
 /// staging area on the VM volume while the guest is frozen, then copied over after it thaws, so
-/// the guest is never frozen for longer than a clone takes.
+/// the guest is never frozen for longer than a clone takes. (Linux without reflinks: see `snapshot`.)
 enum BackupManager {
     static let vmFiles = ["disk.img", "nvram.bin", "config.json"]
     private static let recordFile = "backup.json"
@@ -55,27 +55,58 @@ enum BackupManager {
     }
 
     /// Clones `files` of the VM into `directory` (on the VM storage volume, so instantly). While the VM runs,
-    /// the guest's root filesystem is frozen through the agent for the clone; returns whether it was. macOS has no
+    /// the guest's filesystem is frozen through the agent for the clone; returns whether it was. macOS has no
     /// freeze, so a running macOS guest only syncs and its copy is crash-consistent.
-    static func snapshot(_ vm: String, files: [String], into directory: URL, running: Bool, tart: Tart) async throws -> Bool {
+    ///
+    /// Linux, on a filesystem without reflinks (ext4): the files can only be copied, which takes minutes for a
+    /// large disk. A running VM is paused for that, so that the copy is of one moment, as a clone is, rather than of
+    /// a disk that changes under it.
+    /// `note` hears what the user should know meanwhile.
+    static func snapshot(_ vm: String, files: [String], into directory: URL, running: Bool, tart: Engine,
+                         note: (@Sendable (String) -> Void)? = nil) async throws -> Bool {
         let source = Paths.tartVMDir(vm)
-        var frozen = false
-        if running, (try? await tart.exec(vm, ["sync"]))?.succeeded == true, GuestOS.of(vm) != .darwin {
-            frozen = (try? await tart.exec(vm, ["fsfreeze", "--freeze", "/"]))?.succeeded == true
+        let frozen = running ? await tart.freezeFilesystem(vm) : false
+        var failure: Error?
+        #if os(Linux)
+        var paused = false
+        do {
+            for file in files {
+                let from = source.appending(path: file), to = directory.appending(path: file)
+                if try FileCopy.reflink(from, to: to) { continue }
+                if running, !paused {
+                    try await tart.pause(vm)
+                    paused = true
+                    note?("Copying the disks of \(vm), which is paused meanwhile (its storage has no reflinks)…")
+                }
+                try await Task.detached(priority: .userInitiated) { try FileCopy.copy(from, to: to) }.value
+            }
+        } catch {
+            failure = error
         }
+        // Before the thaw: a paused guest's agent doesn't answer.
+        if paused {
+            do {
+                try await tart.resume(vm)
+                note?("Copied the disks of \(vm), which runs again")
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        #else
         do {
             for file in files {
                 try clone(source.appending(path: file), to: directory.appending(path: file))
             }
         } catch {
-            if frozen { await thaw(vm, tart: tart) }
-            throw error
+            failure = error
         }
+        #endif
         if frozen { await thaw(vm, tart: tart) }
+        if let failure { throw failure }
         return frozen
     }
 
-    static func backup(_ vm: String, running: Bool, tart: Tart, policy: BackupPolicy,
+    static func backup(_ vm: String, running: Bool, tart: Engine, policy: BackupPolicy, note: (@Sendable (String) -> Void)? = nil,
                        progress: (@Sendable (Double) -> Void)? = nil) async throws -> BackupInfo {
         try Storage.require(.backups)
         try Storage.require(.vms)
@@ -94,7 +125,7 @@ enum BackupManager {
         var frozen = false
         do {
             // Freeze the root filesystem through the guest agent so the clone is filesystem-consistent.
-            frozen = try await snapshot(vm, files: files, into: snapshotDir, running: running, tart: tart)
+            frozen = try await snapshot(vm, files: files, into: snapshotDir, running: running, tart: tart, note: note)
 
             if !direct {
                 let snapshot = snapshotDir
@@ -126,13 +157,13 @@ enum BackupManager {
 
     /// Backs up straight to an offsite target, without a local backup: the VM's files are cloned next to the
     /// VM (frozen as for a local backup), pushed from there, and the clone removed.
-    static func backup(_ vm: String, running: Bool, tart: Tart, to backend: OffsiteBackend,
+    static func backup(_ vm: String, running: Bool, tart: Engine, to backend: OffsiteBackend, note: (@Sendable (String) -> Void)? = nil,
                        progress: @escaping ProgressHandler) async throws -> BackupRecord {
         try Storage.require(.vms)
         let date = Date()
         let stage = try stagingDir()
         defer { removeStaging(stage) }
-        let frozen = try await snapshot(vm, files: files(of: vm), into: stage, running: running, tart: tart)
+        let frozen = try await snapshot(vm, files: files(of: vm), into: stage, running: running, tart: tart, note: note)
         if FileManager.default.fileExists(atPath: Paths.metaFile(vm).path) {
             try? clone(Paths.metaFile(vm), to: stage.appending(path: "meta.json"))
         }
@@ -206,10 +237,10 @@ enum BackupManager {
         }
     }
 
-    static func thaw(_ vm: String, tart: Tart) async {
+    static func thaw(_ vm: String, tart: Engine) async {
         // Never leave the guest frozen: retry a few times.
         for attempt in 0..<5 {
-            if (try? await tart.exec(vm, ["fsfreeze", "--unfreeze", "/"], timeout: 15))?.succeeded == true { return }
+            if await tart.thawFilesystem(vm) { return }
             try? await Task.sleep(for: .seconds(Double(attempt + 1)))
         }
     }

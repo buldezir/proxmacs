@@ -142,13 +142,21 @@ export interface Task {
 
 export interface Host {
   hostname: string;
+  /** Where Proxmacs runs: a Mac (Tart) or a Linux host (QEMU/KVM). Older servers leave it out: macOS. */
+  platform?: 'macos' | 'linux';
+  /** "Tart" or "QEMU", and its version (null when it isn't installed). */
+  engine?: string;
+  engineVersion?: string | null;
+  /** Linux: whether the user manager runs without a login, which VMs that start at boot need. */
+  lingering?: boolean;
+  /** macOS only; null on Linux. */
   tartVersion: string | null;
   cpus: number;
   memoryBytes: number;
   osVersion: string;
   diskFreeBytes: number;
   diskTotalBytes: number;
-  /** Apple M3 or later on macOS 15+. */
+  /** Apple M3 or later on macOS 15+; on Linux, KVM's nested support. */
   nestedVirtualization?: boolean;
   web?: { bind: string; port: number; urls: WebURL[] };
 }
@@ -179,6 +187,8 @@ export interface Volume {
   path: string;
   name: string;
   fileSystem: string;
+  /** Can hold VM storage: APFS on macOS; Btrfs, XFS, ext4 and the like on Linux. */
+  supported?: boolean;
   internal: boolean;
   ejectable: boolean;
   freeBytes: number;
@@ -250,6 +260,32 @@ export interface NetInterface {
   device: string;
   name: string;
   default: boolean;
+}
+
+/** Linux: putting a wired port on a new bridge, for Bridged VMs (`GET /api/host/bridge`). */
+export interface BridgeSetup {
+  supported: boolean;
+  reason: string | null;
+  candidates: { device: string; connection: string; addresses: string[]; default: boolean }[];
+  /** A free bridge name, such as br0. */
+  name: string;
+  /** Whether Proxmacs may run the setup as root (install.sh allows it through sudo). */
+  privileged: boolean;
+  /** The same setup, to run on the host. */
+  command: string;
+  job: BridgeJob | null;
+}
+
+export interface BridgeJob {
+  phase: 'applying' | 'confirm' | 'done' | 'failed' | 'undone';
+  device: string;
+  bridge: string;
+  message: string | null;
+  addresses: string[];
+  /** While `confirm`: seconds until NetworkManager puts the old settings back. */
+  secondsLeft: number | null;
+  /** While `confirm`: whether this request reached Proxmacs at one of the bridge's addresses. */
+  overBridge: boolean | null;
 }
 
 export interface Image {

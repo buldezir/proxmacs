@@ -84,20 +84,36 @@ struct WebAPI: Sendable {
         let state = self.state
         let settings = self.settings
         router.get("/api/host") { _, _ in
-            let values = try? Paths.home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
-            let tartVersion = await state.tartVersion
+            let engineVersion = await state.tartVersion
             let listening = await Self.listeningURLs(settings)
-            return API.json([
+            #if os(Linux)
+            let volume = Storage.volume(containing: Paths.home)
+            let disk = (free: volume?.freeBytes ?? 0, total: volume?.totalBytes ?? 0)
+            let tartVersion: String? = nil
+            #else
+            let values = try? Paths.home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey])
+            let disk = (free: values?.volumeAvailableCapacityForImportantUsage ?? 0, total: Int64(values?.volumeTotalCapacity ?? 0))
+            let tartVersion = engineVersion
+            #endif
+            var json: [String: Any] = [
                 "hostname": ProcessInfo.processInfo.hostName,
+                "platform": HostPlatform.name.lowercased(),
+                "engine": Engine.productName,
+                "engineVersion": engineVersion as Any? ?? NSNull(),
                 "tartVersion": tartVersion as Any? ?? NSNull(),
                 "cpus": ProcessInfo.processInfo.activeProcessorCount,
                 "memoryBytes": ProcessInfo.processInfo.physicalMemory,
-                "osVersion": ProcessInfo.processInfo.operatingSystemVersionString,
-                "diskFreeBytes": values?.volumeAvailableCapacityForImportantUsage ?? 0,
-                "diskTotalBytes": values?.volumeTotalCapacity ?? 0,
+                "osVersion": HostPlatform.osVersion,
+                "diskFreeBytes": disk.free,
+                "diskTotalBytes": disk.total,
                 "nestedVirtualization": HostStats.supportsNestedVirtualization,
                 "web": ["bind": settings.bind, "port": settings.port, "urls": listening],
-            ])
+            ]
+            #if os(Linux)
+            // VMs that start on boot need the user manager running without a login.
+            json["lingering"] = SystemdUnit.lingering
+            #endif
+            return API.json(json)
         }
         router.get("/api/host/stats") { _, _ in
             let running = await MainActor.run { state.vms.filter(\.isRunning).map { $0.memoryMB ?? 0 } }
@@ -147,6 +163,9 @@ struct WebAPI: Sendable {
             let preferred = await NetworkInterfaces.defaultRoute()
             return API.json(interfaces.map { ["device": $0.device, "name": $0.name, "default": $0.device == preferred] })
         }
+        #if os(Linux)
+        registerBridge(router)
+        #endif
         router.get("/api/images") { _, _ in
             let progress = ImageDownloads.shared.progress()
             return API.json(ImageStore.entries().map { image -> [String: Any] in
@@ -186,8 +205,76 @@ struct WebAPI: Sendable {
         }
     }
 
+    // MARK: Bridge setup
+
+    #if os(Linux)
+    /// Puts a wired port on a new bridge (BridgeSetup), kept once the browser reaches Proxmacs over it. A job says
+    /// whether the request asking about it came in over the bridge (`overBridge`); the web UI confirms by itself
+    /// only then, and otherwise asks.
+    private func registerBridge(_ router: Router<WebContext>) {
+        let state = state
+        router.get("/api/host/bridge") { _, context in
+            let reason = await BridgeSetup.unsupportedReason()
+            let candidates = reason == nil ? await BridgeSetup.candidates() : []
+            let preferred = await NetworkInterfaces.defaultRoute()
+            let device = candidates.first { $0.device == preferred }?.device ?? candidates.first?.device
+            let name = BridgeSetup.suggestedName()
+            let privileged = if let device { await BridgeSetup.canRunAsRoot(device: device, bridge: name) } else { false }
+            return API.json([
+                "supported": reason == nil,
+                "reason": reason as Any? ?? NSNull(),
+                "candidates": candidates.map {
+                    ["device": $0.device, "connection": $0.connection, "addresses": $0.addresses, "default": $0.device == preferred]
+                },
+                "name": name,
+                "privileged": privileged,
+                "command": "sudo \(CLI.command) bridge-add \(device ?? "<port>")\(name == "br0" ? "" : " --name \(name)")",
+                "job": await BridgeJob.shared.status()?.json(arrivedAt: context.localAddress) as Any? ?? NSNull(),
+            ])
+        }
+        router.post("/api/host/bridge") { request, context in
+            await API.guarded {
+                let body = try await API.body(request)
+                guard let device = body["device"] as? String else { throw APIError(message: "device is required") }
+                let bridge = (body["name"] as? String) ?? BridgeSetup.suggestedName()
+                try await BridgeJob.shared.start(device: device, bridge: bridge)
+                Task { @MainActor in
+                    await state.perform(nil, "Bridge \(device) as \(bridge)") { _ in try await BridgeJob.shared.outcome() }
+                }
+                return API.json(await BridgeJob.shared.status()?.json(arrivedAt: context.localAddress) ?? [:], status: .accepted)
+            }
+        }
+        router.post("/api/host/bridge/confirm") { _, context in
+            await API.guarded {
+                try await BridgeJob.shared.confirm()
+                return API.json(await BridgeJob.shared.status()?.json(arrivedAt: context.localAddress) ?? [:])
+            }
+        }
+    }
+    #endif
+
     // MARK: App updates
 
+    #if os(Linux)
+    /// Linux builds come from a release archive or a package: nothing updates them in place.
+    @MainActor
+    static func updateJSON() -> [String: Any] {
+        ["version": HostPlatform.version, "supported": false,
+         "reason": "Proxmacs on Linux updates with the release archive or your package manager, not from the web UI.",
+         "checking": false, "lastChecked": NSNull(), "available": NSNull(), "install": NSNull(), "error": NSNull()]
+    }
+
+    private func registerUpdate(_ router: Router<WebContext>) {
+        router.get("/api/update") { _, _ in
+            await MainActor.run { API.json(Self.updateJSON()) }
+        }
+        for action in ["check", "install"] {
+            router.post("/api/update/\(action)") { _, _ in
+                API.error("Updates aren't installed from the web UI on Linux")
+            }
+        }
+    }
+    #else
     @MainActor
     static func updateJSON() -> [String: Any] {
         let updater = AppUpdater.shared
@@ -229,6 +316,7 @@ struct WebAPI: Sendable {
             }
         }
     }
+    #endif
 
     // MARK: VMs
 
@@ -833,6 +921,9 @@ struct WebAPI: Sendable {
         router.post("/api/vms/:name/vnc/setup") { _, context in
             await API.guarded {
                 let name = try await Self.requireVM(state, context)
+                #if os(Linux)
+                throw APIError(message: "\(name)'s display is QEMU's own: there is nothing to set up in the guest.")
+                #else
                 guard ScreenSharingSetup.isMacOS(name) else {
                     throw APIError(message: "Screen Sharing setup is for macOS guests. Start a VNC server on port 5900 in \(name).")
                 }
@@ -841,6 +932,7 @@ struct WebAPI: Sendable {
                 }
                 let outcome = try await ScreenSharingSetup.shared.setUp(name)
                 return API.json(["changed": outcome.changed, "message": outcome.message])
+                #endif
             }
         }
         router.ws("/api/vms/:name/vnc/ws") { _, context in
@@ -862,7 +954,7 @@ struct WebAPI: Sendable {
     }
 
     static func volumeJSON(_ volume: VolumeInfo) -> [String: Any] {
-        ["path": volume.path, "name": volume.name, "fileSystem": volume.fileSystem, "internal": volume.isInternal,
+        ["path": volume.path, "name": volume.name, "fileSystem": volume.fileSystem, "supported": volume.isSupported, "internal": volume.isInternal,
          "ejectable": volume.ejectable, "freeBytes": volume.freeBytes, "totalBytes": volume.totalBytes]
     }
 
@@ -884,7 +976,12 @@ struct WebAPI: Sendable {
         case "bridged":
             let iface = (json?["interface"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             if let iface { return .bridged(interface: iface) }
+            #if os(Linux)
+            // The first bridge: the default route's interface is a port, which VMs can't join.
+            return .bridged(interface: await NetworkInterfaces.list().first?.device ?? "br0")
+            #else
             return .bridged(interface: await NetworkInterfaces.defaultRoute() ?? "en0")
+            #endif
         default: return nil
         }
     }
@@ -962,7 +1059,8 @@ enum ConsoleBridge {
                     }
                 }
             }
-            continuation.onTermination = { _ in source.cancel() }
+            let cancel = UncheckedSendable(value: source)
+            continuation.onTermination = { _ in cancel.value.cancel() }
             source.resume()
         }
 

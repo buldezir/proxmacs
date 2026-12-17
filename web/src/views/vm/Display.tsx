@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, enc } from '../../api';
 import { Modal } from '../../components/Modal';
 import { Badge, Field } from '../../components/ui';
+import { usePlatform } from '../../platform';
 import type { VM } from '../../types';
 
 // @novnc/novnc ships CJS with exports.default; Vite can leave it double-wrapped as
@@ -22,6 +23,7 @@ const SCREEN_SHARING_OFF = 4001;
 
 /** Browser display: the guest's Screen Sharing (RFB) session, proxied to noVNC over WebSocket. */
 export function DisplayView({ vm }: { vm: VM }) {
+  const platform = usePlatform();
   const hostRef = useRef<HTMLDivElement>(null);
   const rfbRef = useRef<RFBInstance | null>(null);
   // Bumped by every connect/teardown so an async continuation from an earlier attempt
@@ -242,7 +244,9 @@ export function DisplayView({ vm }: { vm: VM }) {
   return (
     <>
       <div className="console-toolbar">
-        <span className="muted">Display. Streams the guest's screen via its Screen Sharing service.</span>
+        <span className="muted">{platform.linux
+          ? 'Display. The VM’s screen from QEMU, from power-on.'
+          : 'Display. Streams the guest’s screen via its Screen Sharing service.'}</span>
         <div className="spacer" />
         <Badge kind={status.kind}>{status.text}</Badge>
         <button type="button" className="btn small" onClick={connect}>Reconnect</button>

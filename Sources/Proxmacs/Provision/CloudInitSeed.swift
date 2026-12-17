@@ -2,13 +2,28 @@ import Foundation
 
 /// Builds a cloud-init NoCloud seed ISO (volume label `cidata`) for a VM.
 /// The tart-guest-agent packages (.deb and .rpm) are baked into the ISO so first boot needs no internet
-/// to install the agent.
+/// to install the agent. On Linux hosts the agent is qemu-guest-agent, which every distribution packages: the
+/// first boot installs it from the distribution's repositories, if the image doesn't have it already.
 ///
 /// Every build gets a fresh instance-id, so editing a VM's settings and rebuilding the seed makes
 /// cloud-init treat the next boot as a new instance and apply user, keys, password and network again.
 enum CloudInitSeed {
     /// Bumped when seeds gain something older seeds lack (2: the shared-folder mount unit).
     static let version = 2
+
+    /// The guest agent a seed sets up: the engine's.
+    enum Agent {
+        /// tart-guest-agent, from the packages in the seed.
+        case tart
+        /// qemu-guest-agent, from the distribution.
+        case qemu
+
+        #if os(Linux)
+        static let host = Agent.qemu
+        #else
+        static let host = Agent.tart
+        #endif
+    }
     static func versionFile(_ vm: String) -> URL { Paths.vmDir(vm).appending(path: "seed-version") }
 
     /// The host user's OpenSSH public keys (~/.ssh/*.pub). Files in other formats (e.g. RFC 4716
@@ -29,7 +44,8 @@ enum CloudInitSeed {
 
     /// `newIdentity`: a clone's first boot, which must not keep its source's SSH host keys and machine-id.
     /// `instance`: the seed's instance-id, recorded in the guest once provisioning finishes.
-    static func userData(hostname: String, config: CloudInitConfig, newIdentity: Bool = false, instance: String? = nil) -> String {
+    static func userData(hostname: String, config: CloudInitConfig, newIdentity: Bool = false, instance: String? = nil,
+                         agent: Agent = .host) -> String {
         var lines = [
             "#cloud-config",
             "hostname: \(q(hostname))",
@@ -49,14 +65,35 @@ enum CloudInitSeed {
             lines.append("    ssh_authorized_keys:")
             lines += config.sshKeys.map { "      - \(q($0))" }
         }
+        lines.append("write_files:")
+        switch agent {
+        case .tart:
+            lines += [
+                // The packaged unit runs as User=admin (a macOS-guest convention); Debian has no such user,
+                // and fsfreeze for backups needs root anyway.
+                "  - path: /etc/systemd/system/tart-guest-agent.service.d/proxmacs.conf",
+                "    content: |",
+                "      [Service]",
+                "      User=root",
+            ]
+        case .qemu:
+            lines += [
+                // One virtiofs per share (QEMU), tagged with the share's name, each mounted at /mnt/shared/<name>.
+                "  - path: /usr/local/sbin/proxmacs-shares",
+                "    permissions: '0755'",
+                "    content: |",
+                "      #!/bin/sh",
+                "      for file in /sys/fs/virtiofs/*/tag; do",
+                "        [ -e \"$file\" ] || continue",
+                "        tag=$(cat \"$file\")",
+                "        case \"$tag\" in */*|.|..|'') continue ;; esac",
+                "        mkdir -p \"/mnt/shared/$tag\"",
+                "        mountpoint -q \"/mnt/shared/$tag\" || mount -t virtiofs \"$tag\" \"/mnt/shared/$tag\"",
+                "      done",
+                "      exit 0",
+            ]
+        }
         lines += [
-            "write_files:",
-            // The packaged unit runs as User=admin (a macOS-guest convention); Debian has no such user,
-            // and fsfreeze for backups needs root anyway.
-            "  - path: /etc/systemd/system/tart-guest-agent.service.d/proxmacs.conf",
-            "    content: |",
-            "      [Service]",
-            "      User=root",
             // Shared folders (tart run --dir) all use Tart's default tag: one virtiofs, a directory per share.
             "  - path: /etc/systemd/system/proxmacs-shares.service",
             "    content: |",
@@ -67,7 +104,9 @@ enum CloudInitSeed {
             "      Type=oneshot",
             "      RemainAfterExit=yes",
             "      ExecStartPre=-/sbin/modprobe virtiofs",
-            "      ExecStart=/bin/sh -c 'grep -qsx com.apple.virtio-fs.automount /sys/fs/virtiofs/*/tag || exit 0; mkdir -p /mnt/shared; mountpoint -q /mnt/shared || mount -t virtiofs com.apple.virtio-fs.automount /mnt/shared'",
+            agent == .tart
+                ? "      ExecStart=/bin/sh -c 'grep -qsx com.apple.virtio-fs.automount /sys/fs/virtiofs/*/tag || exit 0; mkdir -p /mnt/shared; mountpoint -q /mnt/shared || mount -t virtiofs com.apple.virtio-fs.automount /mnt/shared'"
+                : "      ExecStart=/usr/local/sbin/proxmacs-shares",
             "      [Install]",
             "      WantedBy=multi-user.target",
             "  - path: /etc/proxmacs/authorized_keys",
@@ -77,7 +116,8 @@ enum CloudInitSeed {
             "    permissions: '0700'",
             "    content: |",
         ]
-        lines += provisionScript(config, newIdentity: newIdentity, instance: instance).split(separator: "\n", omittingEmptySubsequences: false).map { "      \($0)" }
+        lines += provisionScript(config, newIdentity: newIdentity, instance: instance, agent: agent)
+            .split(separator: "\n", omittingEmptySubsequences: false).map { "      \($0)" }
         lines += [
             "runcmd:",
             "  - [/usr/local/sbin/proxmacs-provision]",
@@ -87,26 +127,60 @@ enum CloudInitSeed {
 
     /// Runs once per instance (i.e. after every seed rebuild): installs the guest agent and makes the
     /// user's authorized_keys and password exactly what Proxmacs has configured.
-    static func provisionScript(_ config: CloudInitConfig, newIdentity: Bool = false, instance: String? = nil) -> String {
+    static func provisionScript(_ config: CloudInitConfig, newIdentity: Bool = false, instance: String? = nil,
+                                agent: Agent = .host) -> String {
         // Values are validated (user name, $6$ hash alphabet), so single-quoting is safe.
         var script = """
         #!/bin/sh
         set -u
         user='\(config.user)'
-        dev=$(blkid -t LABEL=cidata -o device | head -n1)
-        [ -n "$dev" ] || dev=$(blkid -t LABEL=CIDATA -o device | head -n1)
-        mkdir -p /mnt/cidata
-        if mount -o ro "$dev" /mnt/cidata; then
-          if command -v dpkg >/dev/null; then
-            dpkg -i /mnt/cidata/tart-guest-agent.deb
-          elif command -v rpm >/dev/null; then
-            rpm -U --replacepkgs /mnt/cidata/tart-guest-agent.rpm
-          fi
-          umount /mnt/cidata
-        fi
-        systemctl daemon-reload
-        systemctl enable tart-guest-agent
-        systemctl restart tart-guest-agent
+
+        """
+        switch agent {
+        case .tart:
+            script += """
+            dev=$(blkid -t LABEL=cidata -o device | head -n1)
+            [ -n "$dev" ] || dev=$(blkid -t LABEL=CIDATA -o device | head -n1)
+            mkdir -p /mnt/cidata
+            if mount -o ro "$dev" /mnt/cidata; then
+              if command -v dpkg >/dev/null; then
+                dpkg -i /mnt/cidata/tart-guest-agent.deb
+              elif command -v rpm >/dev/null; then
+                rpm -U --replacepkgs /mnt/cidata/tart-guest-agent.rpm
+              fi
+              umount /mnt/cidata
+            fi
+            systemctl daemon-reload
+            systemctl enable tart-guest-agent
+            systemctl restart tart-guest-agent
+
+            """
+        case .qemu:
+            // RHEL and its rebuilds ship the agent with guest-exec turned off, and SELinux confines what it runs:
+            // Proxmacs runs its reports and fsfreeze through guest-exec.
+            script += """
+            if ! command -v qemu-ga >/dev/null 2>&1; then
+              if command -v apt-get >/dev/null; then
+                DEBIAN_FRONTEND=noninteractive apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q qemu-guest-agent
+              elif command -v dnf >/dev/null; then
+                dnf install -y -q qemu-guest-agent
+              elif command -v yum >/dev/null; then
+                yum install -y -q qemu-guest-agent
+              elif command -v zypper >/dev/null; then
+                zypper --non-interactive install qemu-guest-agent
+              fi
+            fi
+            if [ -f /etc/sysconfig/qemu-ga ]; then
+              sed -i -e 's/^BLACKLIST_RPC=.*/BLACKLIST_RPC=/' -e 's/^FILTER_RPC_ARGS=.*/FILTER_RPC_ARGS=/' /etc/sysconfig/qemu-ga
+            fi
+            command -v setsebool >/dev/null && setsebool -P virt_qemu_ga_run_unconfined on 2>/dev/null
+            systemctl daemon-reload
+            systemctl enable qemu-guest-agent 2>/dev/null
+            systemctl restart qemu-guest-agent
+
+            """
+        }
+        script += """
         systemctl enable --now proxmacs-shares.service
         # A first boot cut short can leave empty host key files; cloud-init keeps existing keys, and sshd
         # won't start with them.
@@ -158,7 +232,8 @@ enum CloudInitSeed {
 
     static func networkConfig(_ network: GuestNetwork) -> String {
         // DHCP with the MAC as client identifier: systemd-networkd defaults to a DUID, which macOS's
-        // bootpd records instead of the MAC, so `tart ip --resolver dhcp` could never find the lease.
+        // bootpd records instead of the MAC, so `tart ip --resolver dhcp` could never find the lease. (libvirt's
+        // dnsmasq records the MAC either way.)
         var lines = [
             "version: 2",
             "ethernets:",
@@ -200,15 +275,33 @@ enum CloudInitSeed {
         try FileManager.default.createDirectory(at: iso.deletingLastPathComponent(), withIntermediateDirectories: true)
         let fresh = iso.deletingLastPathComponent().appending(path: "seed-new.iso")
         try? FileManager.default.removeItem(at: fresh)
+        #if os(Linux)
+        // xorriso's mkisofs mode, or genisoimage (mkisofs), whichever is installed; Rock Ridge and Joliet keep the
+        // names lowercase and long.
+        let tools = ["/usr/bin/xorrisofs", "/usr/bin/genisoimage", "/usr/bin/mkisofs"]
+        guard let tool = tools.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            throw ProxmacsError("Building cloud-init seeds needs xorriso (Fedora: sudo dnf install xorriso; Debian and Ubuntu: sudo apt install xorriso)")
+        }
+        try await Shell.check(tool, ["-quiet", "-output", fresh.path, "-volid", "cidata", "-joliet", "-rock", stage.path])
+        #else
         try await Shell.check("/usr/bin/hdiutil", [
             "makehybrid", "-quiet", "-o", fresh.path, stage.path,
             "-iso", "-joliet", "-default-volume-name", "cidata",
         ])
+        #endif
+        #if os(Linux)
+        // Foundation's replaceItemAt fails on Linux, and loses the new seed while it does: rename(2) replaces the
+        // old one in one step.
+        guard rename(fresh.path, iso.path) == 0 else {
+            throw ProxmacsError("Cannot replace \(iso.path): \(String(cString: strerror(errno)))")
+        }
+        #else
         if FileManager.default.fileExists(atPath: iso.path) {
             _ = try FileManager.default.replaceItemAt(iso, withItemAt: fresh)
         } else {
             try FileManager.default.moveItem(at: fresh, to: iso)
         }
+        #endif
         // The seed holds the password hash.
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: iso.path)
         try? Data(String(version).utf8).write(to: versionFile(name))

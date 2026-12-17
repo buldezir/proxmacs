@@ -1,6 +1,9 @@
 # Proxmacs
 
 A Proxmox-flavoured menubar VM manager for Apple Silicon Macs, built on [Tart](https://github.com/openai/tart).
+It also runs headless on Linux, with QEMU/KVM: see [Proxmacs on Linux](docs/linux.md). The Linux version is meant for
+Apple Silicon as well: a Mac that runs Linux itself, with projects like [gravitylinux.org](https://gravitylinux.org),
+[aurorasilicon.org](https://aurorasilicon.org) and [omarchy.org](https://omarchy.org).
 
 ![Web UI: host summary](docs/host-summary.png)
 
@@ -109,6 +112,8 @@ brew trust openai/tools && brew install openai/tools/tart
 ```
 
 Use the Homebrew build. A Tart built from source lacks the bridging entitlement.
+
+On Linux, see [Proxmacs on Linux](docs/linux.md) for its requirements and install.
 
 ## Install
 

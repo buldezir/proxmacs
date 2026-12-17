@@ -8,6 +8,7 @@ import { ActionButton, Badge, Empty, KV, Loading, MenuButton, Meter, Panel, Segm
 import { fmtBytes, fmtMemMB, fmtPercent, fmtRate, fmtUptime, networkLabel, retentionLabel } from '../../format';
 import { copyText, usePoller } from '../../hooks';
 import { useApp } from '../../store';
+import { usePlatform } from '../../platform';
 import type { GuestInfo, Metrics, MetricsRange, VM, VMSample } from '../../types';
 import { vmDelete, vmPowerOff, vmReboot, vmReset, vmSetTemplate, vmStart, vmStop } from './actions';
 import { BackupButton } from './BackupDialog';
@@ -15,6 +16,7 @@ import { CloneDialog } from './CloneDialog';
 
 export function VMSummary({ vm, navigate }: { vm: VM; navigate: Navigate }) {
   const app = useApp();
+  const platform = usePlatform();
   const confirm = useConfirm();
   const [cloning, setCloning] = useState(false);
   const running = vm.state === 'running';
@@ -71,7 +73,7 @@ export function VMSummary({ vm, navigate }: { vm: VM; navigate: Navigate }) {
         </div>
       )}
       {vm.state === 'missing' && (
-        <div className="note">This VM is registered with Proxmacs but its Tart VM was not found. Restore it from the Backups tab, or pull a snapshot from the Offsite tab.</div>
+        <div className="note">This VM is registered with Proxmacs but its {platform.engine} VM was not found. Restore it from the Backups tab, or pull a snapshot from the Offsite tab.</div>
       )}
       <div className="grid2">
         <Panel title="Status">
@@ -85,7 +87,7 @@ export function VMSummary({ vm, navigate }: { vm: VM; navigate: Navigate }) {
             running && ['Memory', <MemoryUsage vm={vm} />],
             !vm.template && ['IP address', <IPCell vm={vm} />],
             ['Network', networkLabel(vm.network, app.interfaces)],
-            !vm.template && ['Start on login', <AutostartSwitch vm={vm} />],
+            !vm.template && [platform.autostart, <AutostartSwitch vm={vm} />],
             vm.tags.length > 0 && ['Tags', <Tags tags={vm.tags} />],
           ]} />
         </Panel>
@@ -135,8 +137,11 @@ function Usage({ fraction, label }: { fraction: number | null | undefined; label
 
 const HOST_MEMORY_HINT = 'The VM process’s footprint on this Mac: all the guest memory it has written, counted in full '
   + 'whether it is in RAM or compressed by macOS. Idle guest memory compresses well.';
+const LINUX_HOST_MEMORY_HINT = 'The QEMU process’s memory on this host: guest memory it has written, in RAM or in swap. '
+  + 'The guest returns memory it frees to the host.';
 
 function MemoryUsage({ vm }: { vm: VM }) {
+  const platform = usePlatform();
   const s = vm.stats;
   if (!s?.memory) return <span className="muted">measuring…</span>;
   const total = (vm.memoryMB ?? 0) * 2 ** 20;
@@ -145,7 +150,7 @@ function MemoryUsage({ vm }: { vm: VM }) {
       {s.guestUsed != null && s.guestTotal
         ? <>{fmtBytes(s.guestUsed)} used in the guest of {fmtBytes(s.guestTotal)}<Meter fraction={s.guestUsed / s.guestTotal} /></>
         : `${fmtMemMB(vm.memoryMB)} assigned`}
-      <div className="small muted" title={HOST_MEMORY_HINT}>
+      <div className="small muted" title={platform.linux ? LINUX_HOST_MEMORY_HINT : HOST_MEMORY_HINT}>
         {fmtBytes(s.memory)} of host memory{total ? ` (${fmtPercent(s.memory / total)} of assigned)` : ''}
         {/* Only when it says something: a VM that is all in RAM keeps the short line. */}
         {s.memoryResident != null && fmtBytes(s.memoryResident) !== fmtBytes(s.memory) && `, ${fmtBytes(s.memoryResident)} of it in RAM`}
@@ -177,6 +182,7 @@ function IPCell({ vm }: { vm: VM }) {
 
 function AutostartSwitch({ vm }: { vm: VM }) {
   const app = useApp();
+  const platform = usePlatform();
   const { report } = useToast();
   const [busy, setBusy] = useState(false);
   const toggle = async (autostart: boolean) => {
@@ -191,7 +197,7 @@ function AutostartSwitch({ vm }: { vm: VM }) {
   };
   return (
     <label className="check">
-      <input type="checkbox" className="switch" aria-label="Start on login" checked={vm.autostart} disabled={busy}
+      <input type="checkbox" className="switch" aria-label={platform.autostart} checked={vm.autostart} disabled={busy}
         onChange={(e) => toggle(e.target.checked)} />
       {vm.autostart ? `On${vm.startOrder != null ? `, order ${vm.startOrder}` : ''}${vm.startDelay ? `, then wait ${vm.startDelay} s` : ''}` : 'Off'}
     </label>

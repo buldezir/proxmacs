@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 /// glibc-compatible SHA-512 crypt (`$6$`), so guest passwords are stored and seeded only as hashes.
@@ -9,8 +13,7 @@ enum SHA512Crypt {
 
     /// Hash with a random 16-character salt.
     static func hash(_ password: String, rounds: Int = 100_000) -> String {
-        var bytes = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let bytes = secureRandomBytes(16)
         let salt = String(decoding: bytes.map { alphabet[Int($0) & 0x3F] }, as: UTF8.self)
         return hash(password, salt: salt, rounds: rounds)
     }

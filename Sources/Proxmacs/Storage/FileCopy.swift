@@ -1,8 +1,12 @@
+#if os(Linux)
+import CShims
+#endif
 import Foundation
 
-/// Copies VM files between volumes. Within a volume files are APFS clones (instant); across
-/// volumes only the data regions are copied, so sparse disk images stay sparse, and the copy is
-/// flushed to the drive before returning (callers may delete the source afterwards).
+/// Copies VM files between volumes. Within a volume files are APFS clones (instant; Linux: reflinks, on Btrfs,
+/// XFS and bcachefs); across volumes, or on a filesystem without them (ext4), only the data regions are copied, so
+/// sparse disk images stay sparse, and the copy is flushed to the drive before returning (callers may delete the
+/// source afterwards).
 enum FileCopy {
     /// Called with the number of bytes (of logical file size) handled since the last call.
     typealias Progress = (Int64) -> Void
@@ -35,6 +39,22 @@ enum FileCopy {
 
     /// Space a file or tree actually occupies (sparse regions excluded).
     static func allocatedSize(of url: URL) -> Int64 {
+        #if os(Linux)
+        // Foundation on Linux doesn't report allocated sizes: count blocks.
+        func blocks(_ path: String) -> Int64 {
+            var st = stat()
+            return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG ? Int64(st.st_blocks) * 512 : 0
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return 0 }
+        guard isDirectory.boolValue else { return blocks(url.path) }
+        var total: Int64 = 0
+        let enumerator = FileManager.default.enumerator(atPath: url.path)
+        while let item = enumerator?.nextObject() as? String {
+            total += blocks(url.appending(path: item).path)
+        }
+        return total
+        #else
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey]
         if let values = try? url.resourceValues(forKeys: keys), values.isRegularFile == true {
             return Int64(values.totalFileAllocatedSize ?? 0)
@@ -47,6 +67,7 @@ enum FileCopy {
             }
         }
         return total
+        #endif
     }
 
     private static func fileSize(_ url: URL) -> Int64 {
@@ -55,13 +76,42 @@ enum FileCopy {
 
     /// Copies one regular file; `destination` must not exist.
     static func copy(_ source: URL, to destination: URL, progress: Progress? = nil) throws {
+        #if os(Linux)
+        if try reflink(source, to: destination) {
+            progress?(fileSize(source))
+            return
+        }
+        #else
         if clonefile(source.path, destination.path, 0) == 0 {
             progress?(fileSize(source))
             return
         }
         guard errno == EXDEV || errno == ENOTSUP else { throw posixError(errno, source) }
+        #endif
         try sparseCopy(source, to: destination, progress: progress)
     }
+
+    #if os(Linux)
+    /// A reflink of the whole file: true if made, false where the filesystem has none or the files are on different
+    /// filesystems (nothing is left behind then).
+    static func reflink(_ source: URL, to destination: URL) throws -> Bool {
+        let input = open(source.path, O_RDONLY | O_CLOEXEC)
+        guard input >= 0 else { throw posixError(errno, source) }
+        defer { close(input) }
+        var st = stat()
+        guard fstat(input, &st) == 0 else { throw posixError(errno, source) }
+        let output = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & 0o777)
+        guard output >= 0 else { throw posixError(errno, destination) }
+        let cloned = cshims_ficlone(output, input) == 0
+        let code = errno
+        close(output)
+        if cloned { return true }
+        unlink(destination.path)
+        // EXDEV: another filesystem; EOPNOTSUPP, EINVAL, ENOTTY: no reflinks here (ext4, tmpfs, …).
+        guard [EXDEV, EOPNOTSUPP, EINVAL, ENOTTY, ENOSYS].contains(code) else { throw posixError(code, source) }
+        return false
+    }
+    #endif
 
     /// Copies a directory tree (regular files, directories and symlinks); `destination` must not exist.
     static func copyTree(_ source: URL, to destination: URL, progress: Progress? = nil) throws {
@@ -157,7 +207,11 @@ enum FileCopy {
         }
         report(size)
         // External drives can be unplugged: make sure the copy is on the medium before the source goes.
+        #if os(Linux)
+        guard fsync(output) == 0 else { throw posixError(errno, destination) }
+        #else
         guard fcntl(output, F_FULLFSYNC) == 0 || fsync(output) == 0 else { throw posixError(errno, destination) }
+        #endif
         completed = true
     }
 

@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Observation
 import Sparkle
@@ -350,3 +351,4 @@ final class UpdateDriver: NSObject, @preconcurrency SPUUserDriver {
         standard.dismissUpdateInstallation()
     }
 }
+#endif

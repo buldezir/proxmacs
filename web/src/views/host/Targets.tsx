@@ -87,7 +87,7 @@ export function TargetsView() {
   );
 }
 
-const SECRET_HINT = 'Stored on this Mac in an owner-only file; never shown again.';
+const SECRET_HINT = 'Stored on the Proxmacs host in an owner-only file; never shown again.';
 const emptyForm = {
   name: '', keep: '7', smbUrl: '', smbPassword: '',
   pbsHost: '', pbsPort: '8007', pbsDatastore: '', pbsNamespace: '', pbsAuthId: '', pbsSecret: '', pbsFingerprint: '',

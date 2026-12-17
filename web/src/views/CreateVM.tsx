@@ -4,12 +4,15 @@ import { Modal } from '../components/Modal';
 import { useToast } from '../components/Toasts';
 import { Field, Loading, Segmented, Spinner } from '../components/ui';
 import { useApp } from '../store';
+import { usePlatform } from '../platform';
 import type { Image } from '../types';
 import { GuestFields, guestForm, guestPayload, guestProblem, type GuestForm } from './vm/GuestFields';
 import { MemoryField } from './vm/Hardware';
+import { BridgeHint } from './host/BridgeDialog';
 
 export function CreateVMDialog({ onClose }: { onClose: () => void }) {
   const app = useApp();
+  const platform = usePlatform();
   const { toast, report } = useToast();
   const [images, setImages] = useState<Image[] | null>(null);
   const [guest, setGuest] = useState<GuestForm | null>(null);
@@ -120,9 +123,14 @@ export function CreateVMDialog({ onClose }: { onClose: () => void }) {
               </Field>
               <div className="field">
                 <span>Network</span>
-                <Segmented name="mode" value={f.mode} onChange={(mode) => set({ mode })}
+                <Segmented name="mode" value={f.mode}
+                  // Interfaces that appeared after the dialog opened (a bridge just set up) have no choice yet.
+                  onChange={(mode) => set({ mode, iface: f.iface || ((app.interfaces.find((i) => i.default) ?? app.interfaces[0])?.device ?? '') })}
                   options={[['bridged', 'Bridged', !app.interfaces.length], ['nat', 'NAT']]} />
-                <span className="hint">Bridged: own LAN address. NAT: private address behind this Mac.</span>
+                <span className="hint">
+                  Bridged: own LAN address. NAT: private address behind {platform.machine}.
+                  {platform.linux && <BridgeHint />}
+                </span>
               </div>
               {f.mode === 'bridged' && (
                 <Field label="Interface">
@@ -137,7 +145,7 @@ export function CreateVMDialog({ onClose }: { onClose: () => void }) {
             <GuestFields value={guest} onChange={setGuest} natHint={f.mode === 'nat'} />
 
             <div className="check-row">
-              <label className="check"><input type="checkbox" checked={f.autostart} onChange={(e) => set({ autostart: e.target.checked })} />Start on login</label>
+              <label className="check"><input type="checkbox" checked={f.autostart} onChange={(e) => set({ autostart: e.target.checked })} />{platform.autostart}</label>
               <label className="check"><input type="checkbox" checked={f.startNow} onChange={(e) => set({ startNow: e.target.checked })} />Start now</label>
             </div>
           </div>

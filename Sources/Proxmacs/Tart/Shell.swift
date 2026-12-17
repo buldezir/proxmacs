@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 extension String {
     /// Text from a NUL-terminated C buffer filled in by sysctl, realpath and the like.
@@ -24,6 +23,14 @@ struct CommandError: LocalizedError {
         let detail = result.stderr.isEmpty ? result.stdout : result.stderr
         return "`\(command)` failed (\(result.status)): \(detail.trimmingCharacters(in: .whitespacesAndNewlines))"
     }
+}
+
+/// Data written on one thread and read on another.
+private final class LockedData: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func withLock<T>(_ body: (inout Data) -> T) -> T { lock.withLock { body(&data) } }
 }
 
 enum Shell {
@@ -56,7 +63,7 @@ enum Shell {
                 }
 
                 // Drain both pipes concurrently so neither can fill up and block the child.
-                let errData = OSAllocatedUnfairLock(initialState: Data())
+                let errData = LockedData()
                 let group = DispatchGroup()
                 group.enter()
                 DispatchQueue.global().async {

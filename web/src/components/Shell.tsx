@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { fmtDate, fmtDuration, plural, timeFmt } from '../format';
 import { routeHash, useHashRoute, useLocalStorage, type Route } from '../hooks';
+import { platformOf } from '../platform';
 import { useApp } from '../store';
 import type { Task, VM } from '../types';
 import { CreateVMDialog } from '../views/CreateVM';
@@ -99,8 +100,8 @@ function Topbar({ onCreate, onLogout, navigate, navOpen, onToggleNav }: {
         {host && <>
           <strong>{host.hostname || 'host'}</strong>
           <span>·</span>
-          {host.tartVersion ? <span>Tart {host.tartVersion}</span>
-            : <Badge kind="err" title="The tart binary was not found on this Mac">Tart not found</Badge>}
+          {(host.engineVersion ?? host.tartVersion) ? <span>{platformOf(host).engine} {host.engineVersion ?? host.tartVersion}</span>
+            : <Badge kind="err" title={`${platformOf(host).engine} was not found on ${platformOf(host).machine}`}>{platformOf(host).engine} not found</Badge>}
         </>}
       </div>
       <div className="spacer" />
