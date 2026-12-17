@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 /// A key for programs using the web API (`Authorization: Bearer pmx_…`). For now every key has the same
@@ -46,10 +50,7 @@ struct APIKeyStore {
         guard name.count <= 64 else { throw ProxmacsError("Use a name of up to 64 characters") }
         var keys = load()
         guard !keys.contains(where: { $0.name == name }) else { throw ProxmacsError("An API key named \(name) already exists") }
-        var bytes = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-            throw ProxmacsError("Couldn't generate a random key")
-        }
+        let bytes = secureRandomBytes(32)
         let secret = Self.tokenPrefix + bytes.map { String(format: "%02x", $0) }.joined()
         let key = APIKey(name: name, prefix: String(secret.prefix(Self.tokenPrefix.count + 8)), hash: Self.digest(secret))
         keys.append(key)

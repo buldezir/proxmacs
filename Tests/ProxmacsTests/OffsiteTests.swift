@@ -22,8 +22,7 @@ final class OffsiteTests: XCTestCase {
         XCTAssertLessThan(blob.count, compressible.count / 10)
         XCTAssertEqual(try DataBlob.decode(blob), compressible)
 
-        var random = Data(count: 4096)
-        random.withUnsafeMutableBytes { _ = SecRandomCopyBytes(kSecRandomDefault, 4096, $0.baseAddress!) }
+        let random = Data(secureRandomBytes(4096))
         let raw = DataBlob.encode(random)
         XCTAssertEqual([UInt8](raw.prefix(8)), DataBlob.uncompressedMagic, "incompressible data stays raw")
         XCTAssertEqual(try DataBlob.decode(raw), random)
@@ -146,12 +145,12 @@ final class OffsiteTests: XCTestCase {
     func testBackupStraightToTarget() async throws {
         // A stopped VM in a scratch Tart home: clone to staging, push, remove the staging copy.
         let home = tmp.appending(path: "tart", directoryHint: .isDirectory)
-        setenv("TART_HOME", home.path, 1)
-        defer { unsetenv("TART_HOME") }
+        setenv(Paths.vmStorageVariable, home.path, 1)
+        defer { unsetenv(Paths.vmStorageVariable) }
         let vmDir = try makeBackup("tart/vms/direct-vm", size: UInt64(2 * ImageChunker.chunkSize), writes: [(1, 4)])
         let store = ChunkStoreBackend(localRoot: tmp.appending(path: "share"))
 
-        let record = try await BackupManager.backup("direct-vm", running: false, tart: Tart(path: "/usr/bin/false"), to: store) { _ in }
+        let record = try await BackupManager.backup("direct-vm", running: false, tart: Engine(path: "/usr/bin/false"), to: store) { _ in }
         XCTAssertTrue(record.consistent)
         let snapshots = try await store.snapshots(vm: "direct-vm")
         XCTAssertEqual(snapshots.count, 1)

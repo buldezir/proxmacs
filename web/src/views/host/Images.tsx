@@ -6,10 +6,12 @@ import { ActionButton, Badge, Empty, Loading, Panel, Spinner } from '../../compo
 import { fmtBytes } from '../../format';
 import { usePoller } from '../../hooks';
 import { useApp } from '../../store';
+import { usePlatform } from '../../platform';
 import type { Image } from '../../types';
 
 export function ImagesView() {
   const app = useApp();
+  const platform = usePlatform();
   const confirm = useConfirm();
   const { toast } = useToast();
   const [images, setImages] = useState<Image[] | null>(null);
@@ -112,7 +114,7 @@ export function ImagesView() {
         </Panel>
       )}
       <p className="muted small prose">
-        Images are arm64 cloud images, converted to sparse raw disks and cached on this Mac. Download one ahead of time so
+        Images are cloud images for this architecture, converted to sparse raw disks and cached on {platform.machine}. Download one ahead of time so
         creating a VM from it doesn’t wait; otherwise it is downloaded the first time a VM uses it. Deleting a cached image
         doesn’t affect VMs created from it. Images imported from a file (menubar or <span className="mono">cli create --image</span>)
         are listed separately.

@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Proxmacs: a menubar VM manager for Apple Silicon. It is Swift 6.2 (SwiftPM, Swift 6 language mode, macOS 26+) and shells out to the Homebrew `tart`
-binary. A React web UI lives in `web/`. See README.md for features, the CLI and the on-disk layout.
+binary. A React web UI lives in `web/`. See README.md for features, the CLI and the on-disk layout. The same code also
+builds for Linux, where it runs headless with QEMU/KVM (docs/linux.md).
 
 ## Build and check
 
@@ -12,6 +13,10 @@ npm --prefix web run build                 # typecheck + bundle into web/dist (a
 ```
 
 Run both `swift test` and the web build before you finish a change.
+
+A change to shared code must still build on Linux: `swift build && swift test` there too (any Swift 6.2+, zlib's
+headers and `xorriso` installed), or in the `swift:6.2` container. `./scripts/build-linux.sh` makes the release
+archive (docs/linux.md).
 
 ## Releases
 
@@ -61,7 +66,21 @@ gh secret set SPARKLE_PRIVATE_KEY < ~/sparkle/private-key
   - `Web/`: Hummingbird server, `/api/*` and auth.
   - `UI/`: SwiftUI menubar.
 - `web/src/`: React 19 + TS, with no UI library; styles are in `app.css`.
-- `scripts/`: build, uninstall, icon and screenshot generators.
+- `scripts/`: build, uninstall, icon and screenshot generators; `scripts/linux/` holds the Linux installer and unit.
+
+## Linux
+
+One module for both platforms, with `#if os(Linux)` / `#if os(macOS)`, rather than a separate core target:
+
+- `Platform/Platform.swift` picks the engine and the per-VM service: `Engine` is `Tart` or `QEMU` (`QEMU/`), and
+  `VMService` is `LaunchAgent` or `SystemdUnit`. Code that both share calls them through those names.
+- `QEMU/` builds QEMU's command line (`QEMUCommand.swift`), talks QMP and qemu-guest-agent over unix sockets, and finds
+  EDK2 firmware. `VMRunner` supervises QEMU as it does `tart run`.
+- macOS-only frameworks have Linux stand-ins: swift-crypto for CryptoKit, `FoundationNetworking` for URLSession,
+  `Glibc` for Darwin, `/proc` for host and process metrics, the C shims (`FICLONE` reflinks, `openpty`, raw inflate)
+  for clonefile, util.h and Compression. The menubar (`UI/`), Sparkle and NetFS are macOS-only.
+- Foundation's `FileManager.replaceItemAt` fails on Linux and loses the new file: replace a file with `rename(2)`.
+- Linux-only tests are in `LinuxTests.swift`.
 
 ## Testing without touching real data
 

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// A webhook notifications are posted to (Proxmox: Datacenter → Notifications). The URL usually embeds
 /// a token, so it is kept in secrets.json.

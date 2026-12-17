@@ -1,4 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 import NIOCore
 import NIOHTTP1
@@ -38,32 +42,35 @@ final class PBSH2Session: @unchecked Sendable {
         self.multiplexer = multiplexer
     }
 
-    static func open(_ settings: PBSSettings, secret: String, protocolName: String, path: String, query: [(String, String)]) async throws -> PBSH2Session {
-        let group = MultiThreadedEventLoopGroup.singleton
+    /// TLS to PBS: with a fingerprint, exactly that leaf certificate is trusted, whatever names it carries (PBS is
+    /// often reached by IP, with a self-signed certificate).
+    static func tlsHandlerFactory(_ settings: PBSSettings) throws -> @Sendable () throws -> NIOSSLClientHandler {
         let pin = settings.fingerprint.map(PBSFingerprint.normalize)
         var tlsConfiguration = TLSConfiguration.makeClientConfiguration()
-        // A pinned certificate is trusted as-is, whatever names it carries (PBS is often reached by IP).
         if pin != nil { tlsConfiguration.certificateVerification = .noHostnameVerification }
         let sslContext = try NIOSSLContext(configuration: tlsConfiguration)
-        let upgraded = group.next().makePromise(of: NIOHTTP2Handler.StreamMultiplexer.self)
         let host = settings.host
+        return {
+            let isIP = host.contains(":") || host.allSatisfy { $0.isNumber || $0 == "." }
+            guard let pin else { return try NIOSSLClientHandler(context: sslContext, serverHostname: isIP ? nil : host) }
+            return try NIOSSLClientHandler(context: sslContext, serverHostname: isIP ? nil : host) { certificates, promise in
+                let der = (try? certificates.first?.toDERBytes()) ?? []
+                let actual = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+                promise.succeed(actual == pin ? .certificateVerified : .failed)
+            }
+        }
+    }
+
+    static func open(_ settings: PBSSettings, secret: String, protocolName: String, path: String, query: [(String, String)]) async throws -> PBSH2Session {
+        let group = MultiThreadedEventLoopGroup.singleton
+        let makeTLS = try tlsHandlerFactory(settings)
+        let upgraded = group.next().makePromise(of: NIOHTTP2Handler.StreamMultiplexer.self)
 
         let bootstrap = ClientBootstrap(group: group)
             .connectTimeout(.seconds(15))
             .channelInitializer { channel in
                 do {
-                    let isIP = host.contains(":") || host.allSatisfy { $0.isNumber || $0 == "." }
-                    let tls: NIOSSLClientHandler
-                    if let pin {
-                        tls = try NIOSSLClientHandler(context: sslContext, serverHostname: isIP ? nil : host) { certificates, promise in
-                            // Self-signed PBS certs: trust exactly the pinned leaf certificate.
-                            let der = (try? certificates.first?.toDERBytes()) ?? []
-                            let actual = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
-                            promise.succeed(actual == pin ? .certificateVerified : .failed)
-                        }
-                    } else {
-                        tls = try NIOSSLClientHandler(context: sslContext, serverHostname: isIP ? nil : host)
-                    }
+                    let tls = try makeTLS()
                     let pipeline = channel.pipeline.syncOperations
                     try pipeline.addHandler(tls)
                     try pipeline.addHTTPClientHandlers(
@@ -229,7 +236,7 @@ private final class UpgradeFailureHandler: ChannelInboundHandler, RemovableChann
     }
 }
 
-private final class ResponseCollector: ChannelInboundHandler, @unchecked Sendable {
+final class ResponseCollector: ChannelInboundHandler, @unchecked Sendable {
     typealias InboundIn = HTTPClientResponsePart
 
     private let promise: EventLoopPromise<(HTTPResponseHead, ByteBuffer)>

@@ -1,0 +1,14 @@
+# Proxmacs's web UI and backup jobs, for one user (install.sh puts it in /etc/systemd/user):
+#   systemctl --user enable --now proxmacs
+# VMs run under units of their own (dev.proxmacs.vm.<name>), so they keep running while this one restarts.
+[Unit]
+Description=Proxmacs web UI and backup jobs
+Documentation=https://github.com/buldezir/proxmacs
+
+[Service]
+ExecStart="@PREFIX@/bin/proxmacs" serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

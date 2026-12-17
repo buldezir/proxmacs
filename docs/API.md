@@ -116,15 +116,18 @@ wait_task "$(api -X POST $PMX/api/vms -d "$(jq -n --argjson keys "$keys" '{name:
 
 | Method and path | Description |
 | --- | --- |
-| `GET /api/host` | Hostname, macOS and Tart versions, CPUs, memory, disk space, nested virtualization support, web UI URLs |
+| `GET /api/host` | Hostname, `platform` (`macos` or `linux`), OS version, `engine` (`Tart` or `QEMU`) and `engineVersion` (`tartVersion` too, on macOS), CPUs, memory, disk space, nested virtualization support, web UI URLs. On Linux, `lingering`: whether systemd starts the user's units at boot |
 | `GET /api/host/stats` | Live CPU usage, load average, memory breakdown and pressure, memory assigned to running VMs |
-| `GET /api/host/storage` | Where VM disks and backups are stored, and the external volumes they can move to |
+| `GET /api/host/storage` | Where VM disks and backups are stored, and the external volumes they can move to (a volume's `supported` says whether its filesystem can hold them) |
 | `PUT /api/host/storage` | `{"kind": "vms"\|"backups", "path": "/Volumes/…"}` (`path` null = back to the internal disk) → task |
 | `GET /api/host/sshkeys` | The Mac user's SSH public keys |
 | `GET /api/update` | Proxmacs's version and updates: `{version, supported, reason, checking, lastChecked, available, install, error}`. `available` is `{version, date, notes, url}` (notes in Markdown) or null when up to date; `install` is `{phase, progress}` while one runs (`checking`, `downloading`, `extracting`, `installing`) |
 | `POST /api/update/check` | Checks for a new version in the background → `202` and the status; poll `GET /api/update` until `checking` is false |
 | `POST /api/update/install` | Installs the newest version → `202` and the status. Proxmacs quits and opens again (VMs keep running, running tasks are cut off) and every login session ends; an API key keeps working. Only the menubar app of a release build updates (`supported`) |
-| `GET /api/interfaces` | Network interfaces for bridging: `[{device, name, default}]` |
+| `GET /api/interfaces` | Network interfaces for bridging: `[{device, name, default}]`. On Linux, the bridges that hold a network card |
+| `GET /api/host/bridge` | Linux: whether a bridge can be set up for Bridged VMs: `{supported, reason, candidates: [{device, connection, addresses, default}], name, privileged, command, job}`. `job` is the last setup, `{phase, device, bridge, message, addresses, secondsLeft}`, with `phase` `applying`, `confirm`, `done`, `failed` or `undone` |
+| `POST /api/host/bridge` | Linux: `{"device": "end0", "name": "br0"}` moves the port onto a new bridge → `202` and the job. The network drops for a few seconds; once `phase` is `confirm`, keep the bridge with `POST /api/host/bridge/confirm` within `secondsLeft`, or the host puts the old settings back (docs/linux.md) |
+| `POST /api/host/bridge/confirm` | Linux: keeps the bridge being set up → the job |
 | `GET /api/tasks` | Task log, newest first: `[{id, vm, title, status, message, progress, started, finished}]` |
 
 ### Images

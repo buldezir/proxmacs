@@ -1,8 +1,12 @@
+#if canImport(Darwin)
 import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 
 /// Host memory figures, computed the way Activity Monitor does
-/// ("Memory Used" = app memory + wired + compressed).
+/// ("Memory Used" = app memory + wired + compressed). On Linux, from /proc/meminfo (see `HostStats.memory`).
 struct HostMemory: Hashable {
     var total: UInt64
     var used: UInt64
@@ -14,7 +18,7 @@ struct HostMemory: Hashable {
     var free: UInt64
     var swapUsed: UInt64
     var swapTotal: UInt64
-    /// 1 = normal, 2 = warning, 4 = critical (kern.memorystatus_vm_pressure_level).
+    /// 1 = normal, 2 = warning, 4 = critical (kern.memorystatus_vm_pressure_level; Linux: from PSI).
     var pressure: Int
 
     var pressureLabel: String {
@@ -27,6 +31,7 @@ struct HostMemory: Hashable {
 }
 
 enum HostStats {
+    #if os(macOS)
     static func memory() -> HostMemory? {
         var stats = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
@@ -70,6 +75,62 @@ enum HostStats {
               let generation = Int(brand[range].dropFirst("Apple M".count)) else { return false }
         return generation >= 3
     }()
+    #else
+    static func memory() -> HostMemory? {
+        guard let meminfo = try? String(contentsOfFile: "/proc/meminfo", encoding: .utf8) else { return nil }
+        let pressure = (try? String(contentsOfFile: "/proc/pressure/memory", encoding: .utf8)).map(pressureLevel) ?? 1
+        return memory(meminfo: meminfo, compressed: zramBytes(), pressure: pressure)
+    }
+
+    /// "Used" is what the kernel can't hand out without reclaiming (MemTotal − MemAvailable). App memory is
+    /// anonymous memory and shared memory (a VM with shared folders keeps its RAM in a shared memfd); wired is the
+    /// kernel's own unreclaimable memory; compressed is zram's and zswap's pools; cached is reclaimable file cache.
+    static func memory(meminfo: String, compressed zram: UInt64, pressure: Int) -> HostMemory? {
+        var info: [String: UInt64] = [:]
+        for line in meminfo.split(separator: "\n") {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let fields = line[line.index(after: colon)...].split(separator: " ")
+            guard let value = fields.first.flatMap({ UInt64($0) }) else { continue }
+            info[String(line[..<colon])] = fields.count > 1 && fields[1] == "kB" ? value * 1024 : value
+        }
+        guard let total = info["MemTotal"], let available = info["MemAvailable"] else { return nil }
+        let value = { (key: String) in info[key] ?? 0 }
+        let shmem = value("Shmem")
+        let cached = value("Buffers") + value("Cached") + value("SReclaimable")
+        return HostMemory(total: total, used: total - min(available, total),
+                          app: value("AnonPages") + shmem,
+                          wired: value("SUnreclaim") + value("KernelStack") + value("PageTables") + value("SecPageTables"),
+                          compressed: zram + value("Zswap"),
+                          cached: cached - min(shmem, cached), free: value("MemFree"),
+                          swapUsed: value("SwapTotal") - min(value("SwapFree"), value("SwapTotal")), swapTotal: value("SwapTotal"),
+                          pressure: pressure)
+    }
+
+    /// Memory zram devices (compressed swap in RAM, Fedora's default) take: mm_stat's third field.
+    private static func zramBytes() -> UInt64 {
+        let devices = ((try? FileManager.default.contentsOfDirectory(atPath: "/sys/block")) ?? []).filter { $0.hasPrefix("zram") }
+        return devices.reduce(0) { total, device in
+            let stat = (try? String(contentsOfFile: "/sys/block/\(device)/mm_stat", encoding: .utf8)) ?? ""
+            let fields = stat.split(whereSeparator: \.isWhitespace)
+            return total + (fields.count > 2 ? UInt64(fields[2]) ?? 0 : 0)
+        }
+    }
+
+    /// Pressure stall information: the share of the last 10 s that tasks waited for memory. Some tasks waiting
+    /// is a warning; all of them waiting (`full`) for long is critical.
+    static func pressureLevel(_ psi: String) -> Int {
+        func average(_ kind: String) -> Double {
+            let line = psi.split(separator: "\n").first { $0.hasPrefix(kind + " ") }
+            let field = line?.split(separator: " ").first { $0.hasPrefix("avg10=") }
+            return field.flatMap { Double($0.dropFirst(6)) } ?? 0
+        }
+        if average("full") >= 10 { return 4 }
+        if average("some") >= 10 || average("full") >= 2 { return 2 }
+        return 1
+    }
+
+    static var supportsNestedVirtualization: Bool { QEMU.supportsNestedVirtualization }
+    #endif
 
     static func loadAverage() -> [Double] {
         var loads = [Double](repeating: 0, count: 3)

@@ -1,20 +1,53 @@
+#if os(Linux)
+import CShims
+#endif
 import Foundation
 
 @main
 enum Entry {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
+        #if os(Linux)
+        // A write to a socket or pipe whose reader has gone must fail with EPIPE rather than end the process:
+        // Linux has no SO_NOSIGPIPE. There is no menubar: `proxmacs <command>`, with or without `cli`.
+        signal(SIGPIPE, SIG_IGN)
+        // Under systemd stdout is a file or the journal: without this, what the runner and `serve` print arrives
+        // only when they exit.
+        cshims_line_buffer_stdout()
+        CLI.run(args.first == "cli" ? Array(args.dropFirst()) : args)
+        #else
         if args.first == "cli" {
             CLI.run(Array(args.dropFirst()))
         } else {
             ProxmacsApp.main()
         }
+        #endif
     }
 }
 
 /// `Proxmacs cli <command>`: scriptable access to the same AppState the menubar uses.
 enum CLI {
-    static let usage = """
+    #if os(Linux)
+    /// The same commands, as Linux runs them: no menubar, and VM storage on any Linux filesystem.
+    static let usage = [
+        ("usage: Proxmacs cli <command>", "usage: proxmacs <command>"),
+        ("on an external APFS drive", "on another disk"),
+        ("\n                                   (macOS guests: /Volumes/My Shared Files/<share>)", ""),
+        ("run the web UI headless (no menubar)", "run the web UI (the proxmacs service runs this)"),
+        ("move them back to the internal disk", "move them back to the default location\n\n" + bridgeUsage),
+    ].reduce(macUsage) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+    private static let bridgeUsage = """
+      bridge-add <port> [--name br0]   put a wired port on a new bridge, for Bridged VMs (as root: sudo). The
+                                       old settings come back unless you keep the bridge within a minute
+    """
+    /// How messages name this program.
+    static let command = "proxmacs"
+    #else
+    static let usage = macUsage
+    static let command = "Proxmacs cli"
+    #endif
+
+    private static let macUsage = """
     usage: Proxmacs cli <command>
       list
       create <name> [--nat | --bridged <iface>] [--cpus N] [--memory MB] [--disk GB]
@@ -76,6 +109,10 @@ enum CLI {
     """
 
     static func run(_ args: [String]) -> Never {
+        #if os(Linux)
+        // As root, and before AppState, which would make root a data directory.
+        if args.first == "bridge-add" || args.first == "bridge-confirm" { BridgeSetup.cli(args) }
+        #endif
         if args.first == "run-vm", args.count > 1 {
             do { try VMRunner.run(args[1]) } catch {
                 FileHandle.standardError.write(Data("error: \(error.localizedDescription)\n".utf8))
@@ -569,7 +606,7 @@ enum CLI {
             if let error = WebServer.shared.lastError { throw ProxmacsError(error) }
             print("Proxmacs web UI on \(WebServer.shared.url ?? "?")")
             if let fingerprint = WebCertificate.fingerprint() { print("Certificate SHA-256: \(fingerprint)") }
-            if !WebAuth.hasPassword { print("No admin password yet: run `Proxmacs cli web-passwd`.") }
+            if !WebAuth.hasPassword { print("No admin password yet: run `\(command) web-passwd`.") }
             await WebServer.shared.wait()
             if let error = WebServer.shared.lastError { throw ProxmacsError(error) }
 

@@ -6,12 +6,14 @@ import { useToast } from '../../components/Toasts';
 import { ActionButton, Badge, Empty, Field, Panel, Segmented, Spinner } from '../../components/ui';
 import { fmtDate, pad2 } from '../../format';
 import { useApp } from '../../store';
+import { usePlatform } from '../../platform';
 import type { BackupJob, NotifyWhen } from '../../types';
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 export function JobsView({ navigate }: { navigate: Navigate }) {
   const app = useApp();
+  const platform = usePlatform();
   const confirm = useConfirm();
   const { toast } = useToast();
   const [editing, setEditing] = useState<BackupJob | 'new' | null>(null);
@@ -79,7 +81,7 @@ export function JobsView({ navigate }: { navigate: Navigate }) {
       </Panel>
       <p className="muted small prose">
         A job backs up its VMs one after another. How many backups each VM keeps is set on the VM’s Backups tab; VMs set to
-        push offsite automatically are pushed after their backup. A run missed while this Mac slept or Proxmacs wasn’t running
+        push offsite automatically are pushed after their backup. A run missed while {platform.machine} slept or Proxmacs wasn’t running
         is made up within 12 hours. Get notified through{' '}
         <button type="button" className="link" onClick={() => navigate({ type: 'host', tab: 'notifications' })}>notification webhooks</button>.
       </p>
@@ -90,6 +92,7 @@ export function JobsView({ navigate }: { navigate: Navigate }) {
 
 function JobDialog({ job, onClose }: { job: BackupJob | null; onClose: () => void }) {
   const app = useApp();
+  const platform = usePlatform();
   const { toast, report } = useToast();
   const [comment, setComment] = useState(job?.comment ?? '');
   const [enabled, setEnabled] = useState(job?.enabled ?? true);
@@ -162,7 +165,7 @@ function JobDialog({ job, onClose }: { job: BackupJob | null; onClose: () => voi
             {selection === 'all' && <span className="hint">Includes VMs created later.</span>}
           </div>
           <Field label="Destination" hint={target === 'local'
-            ? 'Instant APFS clones in local backups; VMs set to push offsite automatically are pushed afterwards.'
+            ? `${platform.clones[0].toUpperCase()}${platform.clones.slice(1)} in local backups; VMs set to push offsite automatically are pushed afterwards.`
             : `Straight to ${app.target(target)?.name ?? 'the target'}, without local backups; keeps the target’s newest ${app.target(target)?.keep ?? ''} per VM.`}>
             <select value={target} onChange={(e) => setTarget(e.target.value)}>
               <option value="local">Local backups</option>

@@ -3,12 +3,14 @@ import { api, enc } from '../../api';
 import { useToast } from '../../components/Toasts';
 import { Field, Panel, Spinner, Tags } from '../../components/ui';
 import { useApp } from '../../store';
+import { usePlatform } from '../../platform';
 import type { VM } from '../../types';
 
 const parseTags = (text: string) => [...new Set(text.split(/[\s,]+/).map((t) => t.trim().toLowerCase()).filter(Boolean))];
 
 export function OptionsView({ vm }: { vm: VM }) {
   const app = useApp();
+  const platform = usePlatform();
   const { toast, report } = useToast();
   const server = {
     autostart: vm.autostart,
@@ -49,11 +51,16 @@ export function OptionsView({ vm }: { vm: VM }) {
               <label className="check">
                 <input type="checkbox" className="switch" checked={f.autostart} disabled={vm.template}
                   onChange={(e) => set({ autostart: e.target.checked })} />
-                Start on login
+                {platform.autostart}
               </label>
-              <span className="hint">{vm.template ? 'Templates can’t be started.' : 'The VM starts when you log in to this Mac, even if Proxmacs isn’t open.'}</span>
+              <span className="hint">{vm.template ? 'Templates can’t be started.'
+                : platform.linux
+                  ? (app.host?.lingering === false
+                    ? 'The VM starts when you log in to this host. To start it at boot without a login, run `loginctl enable-linger` once.'
+                    : 'The VM starts when this host boots, even if Proxmacs isn’t running.')
+                  : 'The VM starts when you log in to this Mac, even if Proxmacs isn’t open.'}</span>
             </div>
-            <Field label="Start order" hint="VMs that start on login start in this order, lowest first; empty = after the ordered ones.">
+            <Field label="Start order" hint={`VMs that start ${platform.autostartWhen} start in this order, lowest first; empty = after the ordered ones.`}>
               <input type="number" min={0} max={9999} step={1} placeholder="any" value={f.order} onChange={(e) => set({ order: e.target.value })} />
             </Field>
             <Field label="Startup delay (seconds)" hint="Wait this long after starting this VM before starting the next one in order.">

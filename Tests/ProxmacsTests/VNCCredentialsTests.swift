@@ -62,6 +62,7 @@ final class VNCCredentialsTests: XCTestCase {
 }
 
 /// kickstart runs as argv through `tart exec`, where every argument shows up in `ps`.
+#if os(macOS)
 final class ScreenSharingSetupTests: XCTestCase {
     func testActivationCommandsAreFixedAndCarryNoSecret() {
         XCTAssertEqual(ScreenSharingSetup.activationCommand(), [
@@ -119,3 +120,4 @@ final class ScreenSharingSetupTests: XCTestCase {
         """))
     }
 }
+#endif

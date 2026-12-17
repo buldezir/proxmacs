@@ -48,7 +48,7 @@ struct GuestInfo: Sendable {
         """
 
     /// `os` is the VM's, from the refresh (VMItem.os), so a poll doesn't read config.json again.
-    static func fetch(_ vm: String, os: GuestOS?, tart: Tart) async throws -> GuestInfo {
+    static func fetch(_ vm: String, os: GuestOS?, tart: Engine) async throws -> GuestInfo {
         let macOS = os == .darwin
         let result = try await GuestShell.shared.run(vm, macOS ? macOSScript : script, timeout: 10, tart: tart)
         guard result.succeeded else { throw ProxmacsError("The guest's report failed (status \(result.status))") }
@@ -65,7 +65,7 @@ struct GuestInfo: Sendable {
 
     /// nil when the agent can't be reached (yet: a Linux guest gets it on first boot). `os` and `mac` (Tart's network
     /// card) are the VM's, from the refresh.
-    static func address(_ vm: String, os: GuestOS?, mac: String?, tart: Tart) async -> Address? {
+    static func address(_ vm: String, os: GuestOS?, mac: String?, tart: Engine) async -> Address? {
         let script = os == .darwin ? macOSAddressScript : #"ip -4 -o addr show scope global | awk '{ split($4, a, "/"); print a[1] }'"#
         guard let result = try? await GuestShell.shared.run(vm, script, timeout: 10, tart: tart), result.succeeded else { return nil }
         if os == .darwin { return parseMacOSAddress(result.stdout, mac: mac) }

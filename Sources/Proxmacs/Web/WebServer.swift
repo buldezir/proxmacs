@@ -52,7 +52,7 @@ final class WebServer {
     }
 
     nonisolated static func assetsDirectory() -> String {
-        if let bundled = Bundle.main.resourceURL?.appending(path: "WebAssets"),
+        if let bundled = Paths.resources?.appending(path: "WebAssets"),
            FileManager.default.fileExists(atPath: bundled.appending(path: "index.html").path) {
             return bundled.path
         }

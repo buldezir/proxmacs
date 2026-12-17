@@ -3,6 +3,7 @@ import HummingbirdWebSocket
 import NIOCore
 import NIOPosix
 
+#if os(macOS)
 /// Turns Screen Sharing on inside a macOS guest and lets its local accounts sign in. It
 /// changes the guest's settings, so it runs only when someone asks from the Display tab.
 ///
@@ -157,6 +158,7 @@ actor ScreenSharingSetup {
         return ProxmacsError("Could not set up Screen Sharing in \(vm)\(detail). It needs the tart guest agent, and passwordless sudo in the guest.")
     }
 }
+#endif
 
 /// Why a connection to a guest's Screen Sharing port failed. The web UI turns these into
 /// close reasons the user can act on.
@@ -184,11 +186,15 @@ struct GuestLink: Sendable {
         do {
             return try await nio(host: host, port: port)
         } catch {
+            #if os(Linux)
+            throw classify(error)
+            #else
             guard localNetworkPrivacy(error) else { throw classify(error) }
             // A spawned /usr/bin/nc inherits the user's Local Network grants where this
             // binary has none. If it cannot get through either, the user has to allow
             // Local Network for Proxmacs — nothing else can be wrong that we can see.
             return try await nc(host: host, port: port)
+            #endif
         }
     }
 
@@ -227,15 +233,23 @@ struct GuestLink: Sendable {
             ?? codes.first
     }
 
-    private static func nio(host: String, port: Int) async throws -> GuestLink {
+    /// QEMU's own VNC server for the VM's screen, on a Unix socket (Linux).
+    static func connect(unixSocket path: String) async throws -> GuestLink {
+        try await nio(host: nil, port: 0, unixSocket: path)
+    }
+
+    private static func nio(host: String?, port: Int, unixSocket: String? = nil) async throws -> GuestLink {
         let (stream, continuation) = AsyncStream.makeStream(of: Data.self, bufferingPolicy: .unbounded)
-        let channel = try await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+        let bootstrap = ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .connectTimeout(.seconds(10))
             .channelInitializer { channel in
                 channel.pipeline.addHandler(GuestReader(continuation: continuation))
             }
-            .connect(host: host, port: port)
-            .get()
+        let channel = if let unixSocket {
+            try await bootstrap.connect(unixDomainSocketPath: unixSocket).get()
+        } else {
+            try await bootstrap.connect(host: host ?? "", port: port).get()
+        }
         return GuestLink(
             received: stream,
             send: { bytes in
@@ -245,6 +259,7 @@ struct GuestLink: Sendable {
         )
     }
 
+    #if os(macOS)
     private static func nc(host: String, port: Int) async throws -> GuestLink {
         let hop = try NcHop(host: host, port: port)
         // nc exits at once when nothing accepts the connection. This path only runs after
@@ -256,6 +271,7 @@ struct GuestLink: Sendable {
         }
         return hop.link
     }
+    #endif
 }
 
 /// Pushes guest bytes into the bridge's stream. Created inside a `@Sendable` channel
@@ -285,6 +301,7 @@ private final class GuestReader: ChannelInboundHandler, Sendable {
     }
 }
 
+#if os(macOS)
 /// A spawned `/usr/bin/nc`, kept so the bridge can write to its stdin and reap it on close.
 /// It owns both of its descriptors and closes them in `close()`: the app has about 256, and
 /// every Display reconnect through this fallback opens a new hop.
@@ -422,6 +439,7 @@ final class NcHop: @unchecked Sendable {
 
     deinit { close() }
 }
+#endif
 
 /// Bridges a guest's Screen Sharing (RFB on :5900) to a WebSocket for noVNC.
 ///
@@ -445,6 +463,16 @@ enum VNCBridge {
             try await close(outbound, "\(vm) is not running. Start it, then reconnect.")
             return
         }
+        #if os(Linux)
+        // QEMU's display: the screen from power-on, whatever the guest runs, and no sign-in.
+        let link: GuestLink
+        do {
+            link = try await GuestLink.connect(unixSocket: QEMU.socket(vm, "vnc").path)
+        } catch {
+            try await close(outbound, "Cannot reach \(vm)'s display. Stop and start it, then reconnect.")
+            return
+        }
+        #else
         guard let ip = await state.ip(vm) else {
             try await close(outbound, "\(vm) has no IP yet — wait for it to finish booting, then reconnect.")
             return
@@ -457,6 +485,7 @@ enum VNCBridge {
             try await closeAfterFailure(outbound, vm: vm, ip: ip, error: error)
             return
         }
+        #endif
         defer { link.close() }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -479,6 +508,7 @@ enum VNCBridge {
         }
     }
 
+    #if os(macOS)
     /// Says why the connect failed. Whether the port is closed is asked of the guest when
     /// the errno can't tell: Local Network privacy makes a closed port look unreachable.
     private static func closeAfterFailure(_ outbound: WebSocketOutboundWriter, vm: String, ip: String, error: any Error) async throws {
@@ -498,6 +528,7 @@ enum VNCBridge {
             try await close(outbound, "Cannot reach \(vm) at \(ip):5900. Wait for it to finish booting, then reconnect.")
         }
     }
+    #endif
 
     /// Closes the WebSocket with an actionable reason, never longer than the protocol allows.
     private static func close(_ outbound: WebSocketOutboundWriter, _ reason: String, code: Int? = nil) async throws {

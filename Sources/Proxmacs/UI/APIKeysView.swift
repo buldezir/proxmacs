@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 
 /// Create and revoke keys for the web API (docs/API.md).
@@ -138,3 +139,4 @@ struct APIKeysView: View {
         }
     }
 }
+#endif

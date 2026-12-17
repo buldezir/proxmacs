@@ -1,5 +1,11 @@
+#if canImport(CommonCrypto)
 import CommonCrypto
+#endif
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 struct WebSettings: Codable, Hashable {
@@ -42,8 +48,7 @@ enum WebAuth {
 
     static func setPassword(_ password: String) throws {
         guard password.count >= 8 else { throw ProxmacsError("Use at least 8 characters") }
-        var salt = [UInt8](repeating: 0, count: 16)
-        _ = SecRandomCopyBytes(kSecRandomDefault, salt.count, &salt)
+        let salt = secureRandomBytes(16)
         let hash = derive(password, salt: salt, iterations: iterations)
         try Secrets.set(secretKey, "pbkdf2-sha256$\(iterations)$\(Data(salt).base64EncodedString())$\(Data(hash).base64EncodedString())")
     }
@@ -59,6 +64,7 @@ enum WebAuth {
         return zip(actual, expected).reduce(0) { $0 | ($1.0 ^ $1.1) } == 0
     }
 
+    #if canImport(CommonCrypto)
     private static func derive(_ password: String, salt: [UInt8], iterations: UInt32) -> [UInt8] {
         var out = [UInt8](repeating: 0, count: 32)
         let pw = Array(password.utf8)
@@ -71,6 +77,24 @@ enum WebAuth {
         }
         return out
     }
+    #else
+    /// PBKDF2-HMAC-SHA256 with a 32-byte key, a single block (RFC 8018): swift-crypto has HMAC but no PBKDF2.
+    static func derive(_ password: String, salt: [UInt8], iterations: UInt32) -> [UInt8] {
+        // Keyed once; each round copies the keyed state rather than hashing the key again.
+        let keyed = HMAC<SHA256>(key: SymmetricKey(data: Array(password.utf8)))
+        var mac = keyed
+        mac.update(data: salt + [0, 0, 0, 1])
+        var block = Array(mac.finalize())
+        var result = block
+        for _ in 1..<max(iterations, 1) {
+            var round = keyed
+            round.update(data: block)
+            block = Array(round.finalize())
+            for i in result.indices { result[i] ^= block[i] }
+        }
+        return result
+    }
+    #endif
 }
 
 actor SessionStore {
@@ -81,8 +105,7 @@ actor SessionStore {
     private var sessions: [String: Date] = [:]
 
     func create() -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let bytes = secureRandomBytes(32)
         let token = bytes.map { String(format: "%02x", $0) }.joined()
         sessions[token] = Date().addingTimeInterval(Self.lifetime)
         return token

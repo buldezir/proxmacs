@@ -7,9 +7,21 @@ import Foundation
 /// `tart ip --resolver agent` opens. Each one holds a file descriptor in Virtualization.framework's VM
 /// process, which crashes the VM when it reaches 256 of them (openai/tart#1410), and polling did that
 /// in about 15 minutes. A session holds one connection for as long as it lasts.
+///
+/// On Linux, qemu-guest-agent runs each command on its own and holds nothing open, so there is no session: a
+/// command is a `guest-exec` of `sh -c`.
 actor GuestShell {
     static let shared = GuestShell()
 
+    #if os(Linux)
+    func run(_ vm: String, _ script: String, timeout: TimeInterval, tart _: Engine) async throws -> CommandResult {
+        try Storage.require(.vms)
+        let result = try await GuestAgent.exec(vm, ["/bin/sh", "-c", "(\n\(script)\n) </dev/null 2>/dev/null"], timeout: timeout)
+        return CommandResult(status: result.status, stdout: result.stdout, stderr: "")
+    }
+
+    func keep(_ running: Set<String>) {}
+    #else
     private var sessions: [String: GuestShellSession] = [:]
 
     /// Runs `script` with `sh` in the guest, with stdin from /dev/null and stderr discarded. Commands
@@ -33,7 +45,10 @@ actor GuestShell {
             sessions[vm] = nil
         }
     }
+    #endif
 }
+
+#if os(macOS)
 
 /// A `tart exec -i <vm> sh`. Each command is followed by a `printf` of a marker unique to it and the
 /// command's exit status, so the output can be split per command while the shell keeps running.
@@ -195,3 +210,4 @@ final class GuestShellSession: @unchecked Sendable {
         end(ProxmacsError("The guest agent did not answer\(said.isEmpty ? "" : ": \(said)")"))
     }
 }
+#endif

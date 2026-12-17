@@ -3,6 +3,7 @@ import { Badge, KV, Loading, Meter, Panel, StateDot } from '../../components/ui'
 import type { Navigate } from '../../components/Shell';
 import { fmtBytes, fmtMemMB, fmtPercent } from '../../format';
 import { useApp, type StatsSample } from '../../store';
+import { platformOf, usePlatform } from '../../platform';
 import type { HostMemory } from '../../types';
 import { UpdatePanel } from './Update';
 
@@ -23,8 +24,8 @@ export function HostSummary({ navigate }: { navigate: Navigate }) {
         <Panel title="Host">
           <KV rows={[
             ['Hostname', host.hostname || '—'],
-            ['macOS', host.osVersion || '—'],
-            ['Tart', host.tartVersion ?? <Badge kind="err">not found</Badge>],
+            [platformOf(host).os, host.osVersion || '—'],
+            [platformOf(host).engine, (host.engineVersion ?? host.tartVersion) ?? <Badge kind="err">not found</Badge>],
             ['CPUs', String(host.cpus ?? '—')],
             stats?.cpu != null && ['CPU usage', <div>{fmtPercent(stats.cpu)}<Meter fraction={stats.cpu} /></div>],
             load.length === 3 && ['Load average', <span className="mono">{load.map((l) => l.toFixed(2)).join('  ')}</span>],
@@ -88,15 +89,16 @@ export function HostSummary({ navigate }: { navigate: Navigate }) {
 const SEGMENTS: { key: keyof HostMemory; label: string; cls: string; hint: string }[] = [
   { key: 'app', label: 'App', cls: 'seg-app', hint: 'Memory used by apps and VMs' },
   { key: 'wired', label: 'Wired', cls: 'seg-wired', hint: 'Kernel memory that cannot be paged out' },
-  { key: 'compressed', label: 'Compressed', cls: 'seg-compressed', hint: 'Memory compressed to make room' },
+  { key: 'compressed', label: 'Compressed', cls: 'seg-compressed', hint: 'Memory compressed to make room (on Linux, zram and zswap)' },
   { key: 'cached', label: 'Cached files', cls: 'seg-cached', hint: 'File cache, reclaimed when needed' },
 ];
 
 function MemoryPanel({ memory, vmBytes, runningVMs, history }: { memory: HostMemory; vmBytes: number; runningVMs: number; history: StatsSample[] }) {
+  const platform = usePlatform();
   const pct = (n: number) => `${((n / memory.total) * 100).toFixed(2)}%`;
   const pressureKind = memory.pressure === 'critical' ? 'err' : memory.pressure === 'warning' ? 'warn' : 'ok';
   return (
-    <Panel title="Memory" extra={<Badge kind={pressureKind} title="macOS memory pressure">pressure: {memory.pressure}</Badge>}>
+    <Panel title="Memory" extra={<Badge kind={pressureKind} title={platform.linux ? 'Memory pressure: how long tasks waited for memory lately (PSI)' : 'macOS memory pressure'}>pressure: {memory.pressure}</Badge>}>
       <div className="mem-head">
         <div>
           <div className="mem-big">{fmtBytes(memory.used)} <span className="muted">of {fmtBytes(memory.total)} used</span></div>

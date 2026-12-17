@@ -7,6 +7,42 @@ struct HostInterface: Hashable, Identifiable {
 }
 
 enum NetworkInterfaces {
+    #if os(Linux)
+    /// The bridges a VM can join for bridged networking (br0 holding the LAN port, made with nmcli or
+    /// systemd-networkd), named after the ports they hold. Not libvirt's virbr0, which is NAT, nor the bridges of
+    /// Docker, Podman, LXD and other libvirt networks, which hold no port that leads to the LAN.
+    static func list(root: String = "/sys/class/net") async -> [HostInterface] {
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []).sorted()
+        return names.filter { $0 != QEMU.natBridge && FileManager.default.fileExists(atPath: "\(root)/\($0)/bridge") }.compactMap { bridge in
+            let ports = ((try? FileManager.default.contentsOfDirectory(atPath: "\(root)/\(bridge)/brif")) ?? []).sorted()
+            guard ports.contains(where: { isHardware($0, root: root) }) else { return nil }
+            return HostInterface(device: bridge, name: "Bridge \(bridge) (\(ports.joined(separator: ", ")))")
+        }
+    }
+
+    /// Whether an interface is a network card (sysfs links it to its device), or is stacked on one: a bond, a team
+    /// or a VLAN, which link to the interfaces below them. The taps of VMs and the veths of containers are neither.
+    static func isHardware(_ interface: String, root: String = "/sys/class/net", depth: Int = 0) -> Bool {
+        let directory = "\(root)/\(interface)"
+        if FileManager.default.fileExists(atPath: "\(directory)/device") { return true }
+        guard depth < 4 else { return false }
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
+        return entries.contains { $0.hasPrefix("lower_") && isHardware(String($0.dropFirst("lower_".count)), root: root, depth: depth + 1) }
+    }
+
+    /// Interface carrying the default route, from /proc/net/route (destination 00000000).
+    static func defaultRoute() async -> String? {
+        defaultRoute(table: (try? String(contentsOfFile: "/proc/net/route", encoding: .utf8)) ?? "")
+    }
+
+    static func defaultRoute(table: String) -> String? {
+        for line in table.split(separator: "\n").dropFirst() {
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            if fields.count > 2, fields[1] == "00000000" { return String(fields[0]) }
+        }
+        return nil
+    }
+    #else
     /// Physical ports from `networksetup -listallhardwareports`, excluding bridges and Thunderbolt ports.
     static func list() async -> [HostInterface] {
         guard let out = try? await Shell.check("/usr/sbin/networksetup", ["-listallhardwareports"]) else { return [] }
@@ -33,6 +69,7 @@ enum NetworkInterfaces {
             .first { $0.trimmingCharacters(in: .whitespaces).hasPrefix("interface:") }
             .map { $0.split(separator: ":")[1].trimmingCharacters(in: .whitespaces) }
     }
+    #endif
 }
 
 struct HostAddress: Hashable {
@@ -54,7 +91,12 @@ extension NetworkInterfaces {
             let family = Int32(sa.pointee.sa_family)
             guard family == AF_INET || family == AF_INET6 else { continue }
             var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            #if os(Linux)
+            let length = socklen_t(family == AF_INET ? MemoryLayout<sockaddr_in>.size : MemoryLayout<sockaddr_in6>.size)
+            #else
+            let length = socklen_t(sa.pointee.sa_len)
+            #endif
+            guard getnameinfo(sa, length, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let address = String(cBuffer: host)
             if family == AF_INET6, address.lowercased().hasPrefix("fe80:") { continue }
             result.append(HostAddress(device: String(cString: ifa.ifa_name), address: address, ipv6: family == AF_INET6))

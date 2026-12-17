@@ -1,4 +1,6 @@
+#if canImport(AppKit)
 import AppKit
+#endif
 import Foundation
 import Observation
 
@@ -106,7 +108,7 @@ struct TaskRecord: Identifiable, Hashable, Codable {
 @MainActor
 @Observable
 final class AppState {
-    private(set) var tart: Tart?
+    private(set) var tart: Engine?
     private(set) var tartVersion: String?
     private(set) var vms: [VMItem] = []
     /// VM name → what is currently happening to it.
@@ -148,6 +150,9 @@ final class AppState {
 
     private func loop() async {
         while true {
+            #if os(Linux)
+            await QEMU.resumeAbandoned()
+            #endif
             await refresh()
             await runScheduledJobs()
             try? await Task.sleep(for: .seconds(5))
@@ -167,7 +172,7 @@ final class AppState {
     func refresh() async {
         memory = HostStats.memory()
         if tart == nil {
-            tart = Tart.locate()
+            tart = Engine.locate()
             tartVersion = await tart?.version()
         }
         vmStorageOnline = Storage.isAvailable(.vms)
@@ -229,7 +234,7 @@ final class AppState {
         }
     }
 
-    private func resolveAddress(_ item: VMItem, tart: Tart) async -> GuestInfo.Address {
+    private func resolveAddress(_ item: VMItem, tart: Engine) async -> GuestInfo.Address {
         // The guest knows the truth in every mode; until its agent is installed (first boot), or while
         // Tart's card has no address in it, fall back to DHCP leases (NAT) or the host ARP table (bridged).
         // Not `tart ip --resolver agent`, which leaks a connection to the guest each time (see GuestShell).
@@ -342,8 +347,8 @@ final class AppState {
         if let message { tasks[index].message = message }
     }
 
-    private func requireTart() throws -> Tart {
-        guard let tart else { throw ProxmacsError("Tart is not installed (brew install openai/tools/tart)") }
+    private func requireTart() throws -> Engine {
+        guard let tart else { throw ProxmacsError(Engine.missingMessage) }
         if let busy = storageBusy { throw ProxmacsError("\(busy.label) is being moved; try again when that has finished") }
         try Storage.require(.vms)
         return tart
@@ -411,18 +416,18 @@ final class AppState {
             try meta.save()
             task.message("Building cloud-init seed…")
             try await CloudInitSeed.build(name: name, config: config, agentPackages: agent)
-            try LaunchAgent.write(tart: tart, meta: meta)
+            try VMService.write(tart: tart, meta: meta)
         } catch {
             // Roll back so a half-created VM doesn't linger.
             try? await tart.delete(name)
             try? FileManager.default.removeItem(at: Paths.vmDir(name))
-            try? FileManager.default.removeItem(at: LaunchAgent.plistURL(name))
+            try? FileManager.default.removeItem(at: VMService.fileURL(name))
             throw error
         }
 
         if request.startNow {
             task.message("Starting \(name)…")
-            try await LaunchAgent.start(name)
+            try await VMService.start(name)
         }
     }
 
@@ -450,8 +455,8 @@ final class AppState {
             let tart = try requireTart()
             guard let meta = VMMeta.load(vm) else { throw ProxmacsError("missing metadata") }
             if meta.template { throw ProxmacsError("\(vm) is a template: clone it to get a VM you can start") }
-            try LaunchAgent.write(tart: tart, meta: meta)  // pick up any metadata changes
-            try await LaunchAgent.start(vm)
+            try VMService.write(tart: tart, meta: meta)  // pick up any metadata changes
+            try await VMService.start(vm)
             return nil
         }
     }
@@ -481,9 +486,9 @@ final class AppState {
             }
             try await tart.stop(vm, timeout: force ? 0 : 30)
             guard let meta = VMMeta.load(vm) else { throw ProxmacsError("missing metadata") }
-            try LaunchAgent.write(tart: tart, meta: meta)
+            try VMService.write(tart: tart, meta: meta)
             task.message("Starting \(vm)…")
-            try await LaunchAgent.start(vm)
+            try await VMService.start(vm)
             return nil
         }
     }
@@ -494,7 +499,7 @@ final class AppState {
             if item(vm)?.isRunning == true {
                 try? await tart.stop(vm, timeout: 10)
             }
-            await LaunchAgent.remove(vm)
+            await VMService.remove(vm)
             if FileManager.default.fileExists(atPath: Paths.tartVMDir(vm).path) {
                 try await tart.delete(vm)
             }
@@ -600,7 +605,7 @@ final class AppState {
         guard var meta = VMMeta.load(vm) else { throw ProxmacsError("No VM named \(vm)") }
         change(&meta)
         try meta.save()
-        if let tart { try LaunchAgent.write(tart: tart, meta: meta) }
+        if let tart { try VMService.write(tart: tart, meta: meta) }
         if let index = vms.firstIndex(where: { $0.name == vm }) { vms[index].meta = meta }
     }
 
@@ -658,7 +663,7 @@ final class AppState {
                 let stage = try BackupManager.stagingDir()
                 defer { BackupManager.removeStaging(stage) }
                 task.message(running ? "Cloning the disks of running \(source)…" : "Cloning the disks of \(source)…")
-                let frozen = try await BackupManager.snapshot(source, files: files, into: stage, running: running, tart: tart)
+                let frozen = try await BackupManager.snapshot(source, files: files, into: stage, running: running, tart: tart) { task.message($0) }
                 let target = Paths.tartVMDir(name)
                 for file in files {
                     let destination = target.appending(path: file)
@@ -685,17 +690,17 @@ final class AppState {
                     task.message("Building cloud-init seed…")
                     try await CloudInitSeed.build(name: name, config: config, agentPackages: agent, newIdentity: true)
                 }
-                try LaunchAgent.write(tart: tart, meta: meta)
+                try VMService.write(tart: tart, meta: meta)
                 if running, !frozen { note = " (crash-consistent: \(unfrozenReason(source)))" }
             } catch {
                 try? await tart.delete(name)
                 try? FileManager.default.removeItem(at: Paths.vmDir(name))
-                try? FileManager.default.removeItem(at: LaunchAgent.plistURL(name))
+                try? FileManager.default.removeItem(at: VMService.fileURL(name))
                 throw error
             }
             if start {
                 task.message("Starting \(name)…")
-                try await LaunchAgent.start(name)
+                try await VMService.start(name)
             }
             return "Cloned \(source) to \(name)\(note)"
         }
@@ -781,9 +786,14 @@ final class AppState {
         let path = URL(fileURLWithPath: (share.path as NSString).expandingTildeInPath).resolvingSymlinksInPath().path
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
-            throw ProxmacsError("\(share.path) is not a folder on this Mac")
+            throw ProxmacsError("\(share.path) is not a folder on \(HostPlatform.machine)")
         }
         guard !path.contains(":") else { throw ProxmacsError("Folder paths can't contain a colon") }
+        #if os(Linux)
+        guard share.name.utf8.count <= QEMU.maxShareTag else {
+            throw ProxmacsError("Share names can have at most \(QEMU.maxShareTag) characters here")
+        }
+        #endif
         guard let meta = VMMeta.load(vm), !meta.shares.contains(where: { $0.name == share.name }) else {
             throw ProxmacsError("\(vm) already has a share named \(share.name)")
         }
@@ -829,7 +839,7 @@ final class AppState {
             if storageBusy == .backups { throw ProxmacsError("Backups are being moved; try again when that has finished") }
             let running = item(vm)?.isRunning ?? false
             let policy = VMMeta.load(vm)?.backup ?? BackupPolicy()
-            let info = try await BackupManager.backup(vm, running: running, tart: tart, policy: policy) { task.progress($0) }
+            let info = try await BackupManager.backup(vm, running: running, tart: tart, policy: policy, note: { task.message($0) }) { task.progress($0) }
             return info.record.consistent ? "Backup of \(vm) done" : "Backup of \(vm) done (crash-consistent: \(unfrozenReason(vm)))"
         }
         guard ok, let meta = VMMeta.load(vm), meta.offsite.auto, let latest = BackupManager.list(vm).first else { return ok }
@@ -849,7 +859,7 @@ final class AppState {
             let backend = try target.backend()
             let running = item(vm)?.isRunning ?? false
             task.message("Backing up \(vm) to \(target.name)…")
-            let record = try await BackupManager.backup(vm, running: running, tart: tart, to: backend) { task.progress($0) }
+            let record = try await BackupManager.backup(vm, running: running, tart: tart, to: backend, note: { task.message($0) }) { task.progress($0) }
             let kind = record.consistent ? "" : " (crash-consistent: \(unfrozenReason(vm)))"
             do {
                 try await backend.prune(vm: vm, keep: target.keep)
@@ -945,7 +955,7 @@ final class AppState {
     }
 
     /// Disaster recovery: builds a VM that no longer exists from a (possibly pulled) backup.
-    private func recreate(_ vm: String, from backup: BackupInfo, tart: Tart, task: TaskHandle) async throws {
+    private func recreate(_ vm: String, from backup: BackupInfo, tart: Engine, task: TaskHandle) async throws {
         task.message("Recreating \(vm) from backup…")
         let disk = backup.url.appending(path: BackupFiles.disk)
         let size = ((try? FileManager.default.attributesOfItem(atPath: disk.path))?[.size] as? NSNumber)?.int64Value ?? 0
@@ -976,7 +986,7 @@ final class AppState {
         meta.disks = meta.disks.filter { extra.contains($0.file) }
         for file in extra where !meta.disks.contains(where: { $0.file == file }) { meta.disks.append(ExtraDisk(file: file)) }
         try meta.save()
-        try LaunchAgent.write(tart: tart, meta: meta)
+        try VMService.write(tart: tart, meta: meta)
     }
 
     func deleteBackup(_ backup: BackupInfo) throws {
@@ -1103,7 +1113,7 @@ final class AppState {
     /// internal disk). Data reachable at the old location moves along; a new location that already
     /// holds Proxmacs data of the same kind (a reconnected drive) is adopted as is.
     func planStorageChange(_ kind: StorageKind, to path: String?) async throws -> StoragePlan {
-        if kind == .vms && Storage.tartHomeOverridden { throw ProxmacsError("VM storage is set by the TART_HOME environment variable") }
+        if kind == .vms && Storage.tartHomeOverridden { throw ProxmacsError("VM storage is set by the \(Paths.vmStorageVariable) environment variable") }
         if let busy = storageBusy { throw ProxmacsError("\(busy.label) is already being moved") }
         let old = Storage.canonical(Storage.url(kind))
         let requested = path.map(Storage.canonical(path:)) ?? Storage.canonical(kind == .vms ? Paths.defaultTartHome : Paths.defaultBackups)
@@ -1246,6 +1256,7 @@ final class AppState {
 
     // MARK: - Host helpers
 
+    #if os(macOS)
     func openConsole(_ vm: String) {
         guard FileManager.default.fileExists(atPath: VMRunner.socketPath(vm).path) else {
             lastError = "\(vm): no console (is the VM running?)"
@@ -1255,7 +1266,7 @@ final class AppState {
         let body = """
         #!/bin/sh
         printf '\\033]0;%s console\\007' '\(vm)'
-        exec '\(LaunchAgent.selfExecutable)' cli console '\(vm)'
+        exec '\(VMService.selfExecutable)' cli console '\(vm)'
 
         """
         do {
@@ -1275,5 +1286,6 @@ final class AppState {
         NSPasteboard.general.setString(command, forType: .string)
         status = "Copied: \(command)"
     }
+    #endif
 }
 

@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 
 /// One averaged sample of a VM's resource use.
@@ -63,7 +67,7 @@ final class VMMetrics {
         return .milliseconds(Int((step - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: step) + 0.5) * 1000))
     }
 
-    func sample(running: [VMItem], tart: Tart) async {
+    func sample(running: [VMItem], tart: Engine) async {
         let names = Set(running.map(\.name))
         for gone in Set(previous.keys).subtracting(names) {
             previous[gone] = nil
@@ -157,6 +161,16 @@ final class VMMetrics {
 
     // MARK: - Host processes
 
+    struct ProcessUsage: Equatable {
+        var cpuNanos: UInt64
+        var footprint: UInt64
+        var resident: UInt64
+        var diskRead: UInt64
+        var diskWrite: UInt64
+        var started: Date
+    }
+
+    #if os(macOS)
     private static let vzProcess = "com.apple.Virtualization.VirtualMachine"
 
     private static func path(_ pid: pid_t) -> String? {
@@ -207,15 +221,6 @@ final class VMMetrics {
         }
     }
 
-    private struct ProcessUsage {
-        var cpuNanos: UInt64
-        var footprint: UInt64
-        var resident: UInt64
-        var diskRead: UInt64
-        var diskWrite: UInt64
-        var started: Date
-    }
-
     private static let timebase: mach_timebase_info_data_t = {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
@@ -239,6 +244,61 @@ final class VMMetrics {
                             diskWrite: info.ri_diskio_byteswritten, started: started)
     }
 
+    #else
+    /// The VM's QEMU process, from its pid file.
+    private static func isVMProcess(_ pid: pid_t) -> Bool {
+        let cmdline = (try? Data(contentsOf: URL(fileURLWithPath: "/proc/\(pid)/cmdline"))) ?? Data()
+        return String(decoding: cmdline.prefix(256), as: UTF8.self).contains("qemu")
+    }
+
+    static func vmProcesses() -> [String: pid_t] {
+        Dictionary(uniqueKeysWithValues: VMMeta.allNames().compactMap { name in QEMU.pid(name).map { (name, $0) } })
+    }
+
+    private static let ticksPerSecond = UInt64(max(sysconf(Int32(_SC_CLK_TCK)), 1))
+
+    /// The host's boot time, which /proc counts process start times from.
+    private static let bootTime: TimeInterval = {
+        let stat = (try? String(contentsOfFile: "/proc/stat", encoding: .utf8)) ?? ""
+        let line = stat.split(separator: "\n").first { $0.hasPrefix("btime ") }
+        return line.flatMap { TimeInterval($0.dropFirst(6)) } ?? 0
+    }()
+
+    private static func usage(_ pid: pid_t) -> ProcessUsage? {
+        guard let stat = try? String(contentsOfFile: "/proc/\(pid)/stat", encoding: .utf8),
+              let status = try? String(contentsOfFile: "/proc/\(pid)/status", encoding: .utf8) else { return nil }
+        let io = (try? String(contentsOfFile: "/proc/\(pid)/io", encoding: .utf8)) ?? ""
+        return parseUsage(stat: stat, status: status, io: io, ticksPerSecond: ticksPerSecond, bootTime: bootTime)
+    }
+
+    /// From /proc/<pid>/stat (CPU ticks, start time), status (memory) and io (disk). Guest memory QEMU has written
+    /// is resident or swapped: its footprint, as macOS counts it, is both.
+    nonisolated static func parseUsage(stat: String, status: String, io: String, ticksPerSecond: UInt64, bootTime: TimeInterval) -> ProcessUsage? {
+        // The command name, in parentheses, may contain spaces: the fields start after its closing one.
+        guard let close = stat.lastIndex(of: ")") else { return nil }
+        let fields = stat[stat.index(after: close)...].split(separator: " ")
+        guard fields.count > 19, let user = UInt64(fields[11]), let system = UInt64(fields[12]), let start = UInt64(fields[19]) else { return nil }
+        func kilobytes(_ key: String, in text: String) -> UInt64 {
+            let line = text.split(separator: "\n").first { $0.hasPrefix(key + ":") }
+            // "VmRSS:\t  123456 kB"
+            return line.flatMap { UInt64($0.dropFirst(key.count + 1).split(whereSeparator: \.isWhitespace).first ?? "") } ?? 0
+        }
+        func bytes(_ key: String) -> UInt64 {
+            let line = io.split(separator: "\n").first { $0.hasPrefix(key + ":") }
+            return line.flatMap { UInt64($0.dropFirst(key.count + 1).trimmingCharacters(in: .whitespaces)) } ?? 0
+        }
+        let resident = kilobytes("VmRSS", in: status) * 1024
+        // Ticks times a billion passes 64 bits after some 2,100 days of CPU time (at 100 Hz), which a busy VM with
+        // many CPUs reaches within a year: the product is kept in full.
+        let hertz = max(ticksPerSecond, 1)
+        let nanos = (user &+ system).multipliedFullWidth(by: 1_000_000_000)
+        return ProcessUsage(cpuNanos: nanos.high < hertz ? hertz.dividingFullWidth(nanos).quotient : .max,
+                            footprint: resident + kilobytes("VmSwap", in: status) * 1024, resident: resident,
+                            diskRead: bytes("read_bytes"), diskWrite: bytes("write_bytes"),
+                            started: Date(timeIntervalSince1970: bootTime + TimeInterval(start) / TimeInterval(max(ticksPerSecond, 1))))
+    }
+    #endif
+
     // MARK: - Guest
 
     struct GuestCounters: Sendable {
@@ -253,7 +313,7 @@ final class VMMetrics {
     nonisolated static let macOSGuestScript =
         "echo @mem; /usr/sbin/sysctl -n hw.memsize; /usr/bin/vm_stat; echo @net; /usr/sbin/netstat -ib -n"
 
-    nonisolated private static func guestCounters(_ vm: String, os: GuestOS?, tart: Tart) async -> GuestCounters? {
+    nonisolated private static func guestCounters(_ vm: String, os: GuestOS?, tart: Engine) async -> GuestCounters? {
         let macOS = os == .darwin
         let script = macOS ? macOSGuestScript : "cat /proc/net/dev /proc/meminfo"
         guard let result = try? await GuestShell.shared.run(vm, script, timeout: 5, tart: tart), result.succeeded else {
@@ -321,6 +381,22 @@ final class VMMetrics {
 extension HostStats {
     private nonisolated(unsafe) static var lastTicks: (busy: UInt64, total: UInt64)?
 
+    #if os(Linux)
+    /// Share of all host CPUs busy since the previous call (nil on the first), from /proc/stat's `cpu` line:
+    /// user nice system idle iowait irq softirq steal (guest time is counted in user).
+    static func cpuUsage() -> Double? {
+        guard let stat = try? String(contentsOfFile: "/proc/stat", encoding: .utf8),
+              let line = stat.split(separator: "\n").first(where: { $0.hasPrefix("cpu ") }) else { return nil }
+        let ticks = line.split(separator: " ").dropFirst().compactMap { UInt64($0) }
+        guard ticks.count >= 5 else { return nil }
+        let idle = ticks[3] + ticks[4]
+        let busy = ticks.prefix(8).reduce(0, +) - idle
+        let now = (busy: busy, total: busy + idle)
+        defer { lastTicks = now }
+        guard let last = lastTicks, now.total > last.total else { return nil }
+        return Double(now.busy - last.busy) / Double(now.total - last.total)
+    }
+    #else
     /// Share of all host CPUs busy since the previous call (nil on the first).
     static func cpuUsage() -> Double? {
         var load = host_cpu_load_info()
@@ -338,4 +414,5 @@ extension HostStats {
         guard let last = lastTicks, now.total > last.total else { return nil }
         return Double(now.busy - last.busy) / Double(now.total - last.total)
     }
+    #endif
 }

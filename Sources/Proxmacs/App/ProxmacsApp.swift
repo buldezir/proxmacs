@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 
 struct ProxmacsApp: App {
@@ -46,3 +47,4 @@ extension View {
         NSApp.activate(ignoringOtherApps: true)
     }
 }
+#endif

@@ -10,6 +10,9 @@ enum LLMsTxt {
     }
 
     static let text: String = {
+        #if os(Linux)
+        let guide = linuxGuide
+        #endif
         guard let reference = apiReference(), reference.hasPrefix("# ") else {
             return guide + "\nThe API reference is docs/API.md in the Proxmacs repository: https://github.com/buldezir/proxmacs/blob/main/docs/API.md\n"
         }
@@ -22,10 +25,25 @@ enum LLMsTxt {
         let source = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appending(path: "docs/API.md")
-        return [Bundle.main.resourceURL?.appending(path: "API.md"), source].lazy
+        return [Paths.resources?.appending(path: "API.md"), source].lazy
             .compactMap { $0.flatMap { try? String(contentsOf: $0, encoding: .utf8) } }
             .first
     }
+
+    #if os(Linux)
+    /// The guide, for a Linux host: QEMU, its paths and its NAT network.
+    private static let linuxGuide = [
+        ("an Apple Silicon Mac, with Tart", "a Linux host, with QEMU/KVM"),
+        ("https://<mac>:8006", "https://<host>:8006"),
+        ("in the menubar (Proxmacs menu → Web UI → API Keys…), or on the Mac with\n  `Proxmacs cli api-key-add <name>`",
+         "on the host with\n  `proxmacs api-key-add <name>`"),
+        ("On the Mac, use\n  `curl --cacert ~/Library/Application\\ Support/Proxmacs/web/cert.pem`",
+         "On the host, use\n  `curl --cacert ~/.local/share/proxmacs/web/cert.pem`"),
+        ("the Mac user's keys", "the host user's keys"),
+        ("(`192.168.64.x`)\n  is reachable only from the Mac", "(`192.168.122.x`)\n  is reachable only from the host"),
+        ("**On the Mac itself**, `Proxmacs cli`", "**On the host itself**, `proxmacs`"),
+    ].reduce(guide) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+    #endif
 
     private static let guide = #"""
         # Proxmacs

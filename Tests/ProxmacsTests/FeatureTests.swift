@@ -147,6 +147,7 @@ final class GuestParsingTests: XCTestCase {
         XCTAssertNil(VMMetrics.parseMacOSGuest("@mem\n8589934592\n@net\n"), "no vm_stat, no figure")
     }
 
+    #if os(macOS)
     /// The counters come from tools that the macOS test machine has too.
     func testMacOSGuestScriptRunsOnMacOS() async throws {
         let result = try await Shell.run("/bin/sh", ["-c", VMMetrics.macOSGuestScript], timeout: 30)
@@ -156,6 +157,7 @@ final class GuestParsingTests: XCTestCase {
         XCTAssertGreaterThan(counters.memUsed, 0)
         XCTAssertLessThanOrEqual(counters.memUsed, counters.memTotal)
     }
+    #endif
 
     func testGuestInfo() {
         let text = """
@@ -250,6 +252,7 @@ final class GuestParsingTests: XCTestCase {
         XCTAssertEqual(info.filesystems.first?.used, (189557616 - 146802204) * 1024, "the container's use, not the system volume's")
     }
 
+    #if os(macOS)
     /// The report runs in the guest; macOS hosts run the same tools, so check it against the real ones here.
     func testMacOSScriptRunsOnMacOS() async throws {
         let result = try await Shell.run("/bin/sh", ["-c", GuestInfo.macOSScript], timeout: 30)
@@ -261,6 +264,7 @@ final class GuestParsingTests: XCTestCase {
         XCTAssertTrue(info.filesystems.contains { $0.mount == "/" && $0.used > 0 && $0.used <= $0.size },
                       "\(info.filesystems.map(\.mount))")
     }
+    #endif
 }
 
 final class CloneSeedTests: XCTestCase {
@@ -276,6 +280,7 @@ final class CloneSeedTests: XCTestCase {
         XCTAssertTrue(clone.contains("systemd-machine-id-setup"))
     }
 
+    #if os(macOS)
     func testRunArgumentsCarryDisksSharesAndNested() {
         var meta = VMMeta(name: "x", network: .bridged(interface: "en0"), autostart: false)
         meta.disks = [ExtraDisk(file: "disk1.img")]
@@ -303,6 +308,7 @@ final class CloneSeedTests: XCTestCase {
         XCTAssertFalse(LaunchAgent.tartRunArguments(meta: meta, os: .darwin, serialPath: "/dev/ttys001").contains(seed),
                        "a seed left by an older clone isn't attached to a macOS guest")
     }
+    #endif
 }
 
 final class GuestOSTests: XCTestCase {
@@ -443,12 +449,14 @@ final class GuestOSTests: XCTestCase {
         XCTAssertEqual(script.components(separatedBy: " && ").count, 5, "stops at the first step that fails")
     }
 
+    #if os(macOS)
     /// A clone gets a new MAC address, and a macOS clone a new machine identifier (serial number) too.
     func testCloneSetArguments() {
         XCTAssertEqual(Tart.setArguments("c", randomMAC: true, randomSerial: true), ["set", "c", "--random-mac", "--random-serial"])
         XCTAssertEqual(Tart.setArguments("c", randomMAC: true), ["set", "c", "--random-mac"])
         XCTAssertEqual(Tart.setArguments("c", cpu: 4, diskSizeGB: 40), ["set", "c", "--cpu", "4", "--disk-size", "40"])
     }
+    #endif
 
     /// A macOS guest has no systemctl, and `tart exec` hangs if the guest goes down under it.
     func testRebootCommand() throws {

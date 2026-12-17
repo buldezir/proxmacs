@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 
 struct VMRowView: View {
@@ -107,3 +108,4 @@ struct VMRowView: View {
         }
     }
 }
+#endif

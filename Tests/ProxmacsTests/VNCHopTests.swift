@@ -18,7 +18,8 @@ final class VNCHopTests: XCTestCase {
 
     func testNIOEchoBothWaysAndPeerCloseEndsTheStream() async throws {
         let link = try await GuestLink.connect(host: "127.0.0.1", port: server.port)
-        let received = Task { await Self.collect(link.received) }
+        let stream = link.received
+        let received = Task { await VNCHopTests.collect(stream) }
 
         try await link.send(Array("RFB 003.008\n".utf8))
         let echoed = await received.value
@@ -28,7 +29,8 @@ final class VNCHopTests: XCTestCase {
 
     func testNIOWriteAfterPeerCloseDoesNotCrash() async throws {
         let link = try await GuestLink.connect(host: "127.0.0.1", port: server.port)
-        let received = Task { await Self.collect(link.received) }
+        let stream = link.received
+        let received = Task { await VNCHopTests.collect(stream) }
 
         try await link.send(Array("RFB 003.008\n".utf8))
         _ = await received.value // the mock echoes and closes, so the stream has ended
@@ -38,10 +40,12 @@ final class VNCHopTests: XCTestCase {
         link.close()
     }
 
+    #if os(macOS)
     func testNcHopEchoAndWriteAfterCloseDoesNotCrash() async throws {
         let hop = try NcHop(host: "127.0.0.1", port: server.port)
         let link = hop.link
-        let received = Task { await Self.collect(link.received) }
+        let stream = link.received
+        let received = Task { await VNCHopTests.collect(stream) }
 
         try await link.send(Array("RFB 003.008\n".utf8))
         let echoed = await received.value
@@ -68,6 +72,7 @@ final class VNCHopTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertLessThan(openDescriptors() - before, 5)
     }
+    #endif
 
     func testClassifyDistinguishesPrivacyFromRefusal() {
         let refused = IOError(errnoCode: ECONNREFUSED, reason: "connect")

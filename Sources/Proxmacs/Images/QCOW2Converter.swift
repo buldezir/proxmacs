@@ -1,4 +1,8 @@
+#if canImport(Compression)
 import Compression
+#else
+import CShims
+#endif
 import Foundation
 
 enum QCOW2Error: LocalizedError {
@@ -98,11 +102,17 @@ enum QCOW2Converter {
                     let compressed = try readUpTo(input, count: compressedSize, at: hostOffset)
                     let decoded = cluster.withUnsafeMutableBytes { dst in
                         compressed.withUnsafeBytes { src in
+                            #if canImport(Compression)
                             // COMPRESSION_ZLIB is raw DEFLATE (RFC 1951), which is what qcow2 stores.
                             compression_decode_buffer(
                                 dst.baseAddress!.assumingMemoryBound(to: UInt8.self), clusterSize,
                                 src.baseAddress!.assumingMemoryBound(to: UInt8.self), compressed.count,
                                 nil, COMPRESSION_ZLIB)
+                            #else
+                            max(Int(cshims_inflate_raw(
+                                src.baseAddress!.assumingMemoryBound(to: UInt8.self), UInt(compressed.count),
+                                dst.baseAddress!.assumingMemoryBound(to: UInt8.self), UInt(clusterSize))), 0)
+                            #endif
                         }
                     }
                     guard decoded > 0 else { throw QCOW2Error.corrupt("cannot inflate cluster at guest offset \(guestOffset)") }

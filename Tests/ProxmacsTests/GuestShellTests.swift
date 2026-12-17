@@ -2,6 +2,7 @@ import XCTest
 @testable import Proxmacs
 
 final class GuestShellTests: XCTestCase {
+    #if os(macOS)
     /// Stands in for `tart exec -i <vm> sh`: runs the shell on this Mac.
     private func fakeTart() throws -> Tart {
         let url = FileManager.default.temporaryDirectory.appending(path: "fake-tart-\(UUID().uuidString)")
@@ -80,6 +81,7 @@ final class GuestShellTests: XCTestCase {
         }
         XCTAssertFalse(session.isAlive)
     }
+    #endif
 
     func testCrashReason() {
         let crash = """

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { api } from '../../api';
 import { useToast } from '../../components/Toasts';
 import { Badge, Field, Segmented, Spinner } from '../../components/ui';
+import { usePlatform } from '../../platform';
 import type { CloudInit } from '../../types';
 
 /** Cloud-init settings as edited in a form (strings, one SSH key per line). */
@@ -71,6 +72,7 @@ export function GuestFields({ value: f, onChange, passwordState, natHint }: {
   natHint?: boolean;
 }) {
   const { toast, report } = useToast();
+  const platform = usePlatform();
   const [loadingKeys, setLoadingKeys] = useState(false);
   const set = (patch: Partial<GuestForm>) => onChange({ ...f, ...patch });
   const editing = passwordState !== undefined;
@@ -86,7 +88,7 @@ export function GuestFields({ value: f, onChange, passwordState, natHint }: {
       if (!fresh.length) {
         toast(keys.length
           ? 'Those keys are already in the list'
-          : 'This Mac has no SSH public keys in ~/.ssh. Generate one with `ssh-keygen -t ed25519`, or paste a key below.', keys.length ? 'info' : 'error');
+          : `${platform.Machine} has no SSH public keys in ~/.ssh. Generate one with \`ssh-keygen -t ed25519\`, or paste a key below.`, keys.length ? 'info' : 'error');
         return;
       }
       set({ sshKeys: [...current, ...fresh].join('\n') });
@@ -126,7 +128,7 @@ export function GuestFields({ value: f, onChange, passwordState, natHint }: {
           SSH public keys <span className="muted">({keyCount})</span>
           <span className="spacer" />
           <button type="button" className="btn small" onClick={addHostKeys} disabled={loadingKeys}>
-            {loadingKeys && <Spinner />}Add this Mac’s keys
+            {loadingKeys && <Spinner />}Add {platform.machine}’s keys
           </button>
         </span>
         <textarea rows={4} spellCheck={false} placeholder="ssh-ed25519 AAAA… user@host (one per line)"
@@ -140,11 +142,11 @@ export function GuestFields({ value: f, onChange, passwordState, natHint }: {
           options={[['dhcp', 'DHCP'], ['static', 'Static']]} />
       </div>
       {!f.dhcp && <>
-        <Field label="Address" hint={natHint ? 'NAT network: 192.168.64.0/24' : 'CIDR, e.g. 192.168.1.50/24'}>
+        <Field label="Address" hint={natHint ? `NAT network: ${platform.linux ? '192.168.122.0/24' : '192.168.64.0/24'}` : 'CIDR, e.g. 192.168.1.50/24'}>
           <input type="text" required placeholder="192.168.1.50/24" spellCheck={false} autoComplete="off"
             value={f.address} onChange={(e) => set({ address: e.target.value })} />
         </Field>
-        <Field label="Gateway" hint={natHint ? 'NAT gateway: 192.168.64.1' : undefined}>
+        <Field label="Gateway" hint={natHint ? `NAT gateway: ${platform.linux ? '192.168.122.1' : '192.168.64.1'}` : undefined}>
           <input type="text" placeholder="192.168.1.1" spellCheck={false} autoComplete="off"
             value={f.gateway} onChange={(e) => set({ gateway: e.target.value })} />
         </Field>

@@ -1,3 +1,4 @@
+#if os(macOS)
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -151,3 +152,4 @@ struct NewVMView: View {
         }
     }
 }
+#endif

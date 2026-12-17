@@ -5,7 +5,12 @@ final class StorageTests: XCTestCase {
     private var dir: URL!
 
     override func setUpWithError() throws {
+        #if os(Linux)
+        // /tmp is often tmpfs, which can't hold VM storage: use the disk the home directory is on.
+        dir = Paths.home.appending(path: ".cache/proxmacs-storage-\(UUID().uuidString)")
+        #else
         dir = FileManager.default.temporaryDirectory.appending(path: "proxmacs-storage-\(UUID().uuidString)")
+        #endif
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
@@ -70,8 +75,15 @@ final class StorageTests: XCTestCase {
         XCTAssertThrowsError(try Storage.validate(Paths.support.appending(path: "x").path, for: .backups))
     }
 
-    func testCanonicalResolvesSymlinkedParents() {
+    func testCanonicalResolvesSymlinkedParents() throws {
+        #if os(macOS)
         // /tmp is a symlink to /private/tmp.
         XCTAssertEqual(Storage.canonical(path: "/tmp/proxmacs-not-there/x").path, "/private/tmp/proxmacs-not-there/x")
+        #endif
+        let real = dir.appending(path: "real")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: dir.appending(path: "link"), withDestinationURL: real)
+        XCTAssertEqual(Storage.canonical(path: dir.appending(path: "link/not-there/x").path).path,
+                       Storage.canonical(real).appending(path: "not-there/x").path)
     }
 }
