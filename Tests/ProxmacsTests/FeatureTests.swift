@@ -412,11 +412,15 @@ final class GuestOSTests: XCTestCase {
 
     /// The same tools on the macOS test machine.
     func testMacOSAddressScriptRunsOnMacOS() async throws {
+        #if !os(macOS)
+        throw XCTSkip("the script is for macOS's ifconfig and nc")
+        #else
         let result = try await Shell.run("/bin/sh", ["-c", GuestInfo.macOSAddressScript], timeout: 30)
         XCTAssertTrue(result.succeeded, "status \(result.status): \(result.stderr)")
         let address = GuestInfo.parseMacOSAddress(result.stdout, mac: nil)
         XCTAssertNotNil(address.ip, result.stdout)
         XCTAssertNotNil(address.remoteLogin, result.stdout)
+        #endif
     }
 
     /// Proxmacs remembers the OS, so a macOS VM is still one while Tart's config.json can't be read.

@@ -1,0 +1,50 @@
+# Tests Proxmacs on pull requests: the Mac version, the Linux one and the web
+# UI. Nothing is packaged here: release.yml builds the app and the Linux
+# archive, on tags.
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    name: macOS
+    # The same Xcode as development and the release.
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v7
+      - run: xcodebuild -version && swift --version
+      - run: swift build
+      - run: swift test
+
+  linux:
+    name: Linux
+    # Linux on Apple silicon is arm64.
+    runs-on: ubuntu-24.04-arm
+    container: swift:6.2
+    steps:
+      - uses: actions/checkout@v7
+      - run: apt-get update && apt-get install -y --no-install-recommends zlib1g-dev xorriso
+      - run: swift build
+      - run: swift test
+
+  web:
+    name: Web UI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci --no-audit --no-fund
+      - run: npm --prefix web run build   # typecheck and bundle

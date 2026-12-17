@@ -14,13 +14,18 @@ npm --prefix web run build                 # typecheck + bundle into web/dist (a
 
 Run both `swift test` and the web build before you finish a change.
 
+`.github/workflows/ci.yml` runs them on pull requests: `swift build && swift test` on macOS (`xcode-27`) and on Linux
+(arm64, in the `swift:6.2` container), and the web build. It packages nothing; artifacts come from a release. A
+container's disk is an overlay and it has no macOS tools: tests that need either skip themselves there.
+
 A change to shared code must still build on Linux: `swift build && swift test` there too (any Swift 6.2+, zlib's
 headers and `xorriso` installed), or in the `swift:6.2` container. `./scripts/build-linux.sh` makes the release
 archive (docs/linux.md).
 
 ## Releases
 
-`.github/workflows/release.yml` runs on `v*` tags, on the `xcode-27` runner:
+`.github/workflows/release.yml` runs on `v*` tags (the app on the `xcode-27` runner, the Linux archive on
+`ubuntu-24.04-arm`):
 
 - `build-app.sh` builds the app with the tag as `VERSION`, and as `BUILD`, a build number that only grows (`0.3.0-beta.2` →
   30002, `0.3.0` → 30099), which Sparkle compares. A local build is version `0.1`, and doesn't update.
@@ -32,6 +37,8 @@ archive (docs/linux.md).
   (`SPARKLE_PRIVATE_KEY`, checked against the app's `SUPublicEDKey`) and the release's notes up to its `## Downloads`,
   if the release is written by then. The release job uploads `Proxmacs-macOS-arm64.zip` and `SHA256SUMS`, then the
   feed, which `SUFeedURL` reads from the latest release.
+- The `linux` job runs `scripts/build-linux.sh` in `swift:6.2-rhel-ubi9` (glibc 2.34), with the tag as `VERSION`, and
+  the release job uploads `proxmacs-<version>-linux-arm64.tar.gz` with the app.
 - A tag without the secrets fails. A run by hand without them signs ad hoc and keeps the zip as a run artifact. An ad
   hoc build has no hardened runtime, under which it couldn't load Sparkle.framework. A run by hand takes a `version`,
   such as `0.2.0-test.1`, to build an app that offers and takes updates, and a `bundle_id`, such as

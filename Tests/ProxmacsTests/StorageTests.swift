@@ -55,6 +55,11 @@ final class StorageTests: XCTestCase {
     }
 
     func testValidateAcceptsNewEmptyOrMatchingFolders() throws {
+        #if os(Linux)
+        // A container's disk is an overlay, which VM storage isn't for.
+        let volume = try XCTUnwrap(Storage.volume(containing: dir))
+        try XCTSkipUnless(volume.isSupported, "the home directory is on \(volume.fileSystem)")
+        #endif
         let fresh = dir.appending(path: "new/VMs")
         XCTAssertEqual(try Storage.validate(fresh.path, for: .vms), Storage.canonical(fresh))
 
